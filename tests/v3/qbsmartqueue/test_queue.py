@@ -1,0 +1,165 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from app.plugins import qbsmartqueue as plugin
+from app.plugins.qbsmartqueue import QbSmartQueue
+from app.plugins.qbsmartqueue import queue
+from app.schemas.types import EventType
+
+
+def torrent(name, *, left=1, size=10, added=1, state="stoppedDL", **fields):
+    return queue.Torrent.from_qb({
+        "hash": name, "name": name, "amount_left": left * queue.GIB,
+        "total_size": size * queue.GIB, "added_on": added, "state": state, **fields,
+    })
+
+
+def payload(name, state, size, *, tags="MOVIEPILOT", path="", added=1):
+    return {
+        "hash": name, "name": name, "amount_left": size * queue.GIB,
+        "total_size": size * queue.GIB, "state": state, "tags": tags,
+        "save_path": path, "added_on": added,
+    }
+
+
+def test_zero_weights_and_older_tasks():
+    config = queue.normalize_config({"weight_wait": 0, "low_speed_threshold_kib": "0"})
+    assert config["weight_wait"] == config["low_speed_threshold_kib"] == 0
+    old = torrent("old", added=1, size=20)
+    small = torrent("small", added=2, size=1)
+    assert queue.rank([small, old], (0, 0, 0, 0)) == [old, small]
+    assert queue.rank([old, small], (0, 1, 0, 0)) == [small, old]
+
+
+def test_overflow_keeps_forced_and_prefers_low_speed():
+    config = queue.normalize_config({"max_capacity_gb": 10})
+    forced = torrent("forced", left=5, added=4, state="forcedDL")
+    slow = torrent("slow", left=5, added=3, state="stalledDL")
+    fast = torrent("fast", left=5, added=2, state="downloading", dlspeed=200_000)
+    actions = queue.choose_stops([forced, slow, fast], [], queue.DiskBudget([], 0), config)
+    assert actions["超出并发体积，暂停"] == [fast]
+
+
+def test_disk_budget_accounts_for_multiple_roots(tmp_path, monkeypatch):
+    first = tmp_path / "a"
+    second = tmp_path / "b"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.setattr(queue, "disk_usage", lambda _: SimpleNamespace(free=10 * queue.GIB))
+    disks = queue.DiskBudget([str(first), str(second)], 2 * queue.GIB)
+    running = torrent("running", left=4, save_path=str(first), state="downloading")
+    fit = torrent("fit", left=4, save_path=str(second))
+    other = torrent("other", left=1, save_path=str(first / "sub"))
+    disks.reserve(running)
+    assert disks.can_start(fit)
+    disks.reserve(fit)
+    assert not disks.can_start(other)
+
+
+def test_nested_disk_and_oversized_fallback(tmp_path, monkeypatch):
+    missing = tmp_path / "missing"
+    monkeypatch.setattr(queue, "disk_usage", lambda _: SimpleNamespace(free=100 * queue.GIB))
+    disks = queue.DiskBudget([str(tmp_path), str(missing)], 5 * queue.GIB)
+    config = queue.normalize_config({"max_capacity_gb": 5})
+    blocked = torrent("blocked", left=10, save_path=str(missing / "sub"))
+    allowed = torrent("allowed", left=10, save_path=str(tmp_path / "sibling"))
+    done = torrent("done", left=0, save_path=str(missing))
+    starts, skipped, oversized = queue.choose_starts([], [blocked, allowed, done], disks, config)
+    assert starts == [done, allowed]
+    assert skipped == [blocked]
+    assert oversized == allowed
+
+
+@pytest.fixture
+def running_plugin(monkeypatch):
+    instance = QbSmartQueue()
+    monkeypatch.setattr(instance, "post_message", Mock())
+    monkeypatch.setattr(instance, "get_data", Mock(return_value=None))
+    monkeypatch.setattr(instance, "save_data", Mock())
+    instance.init_plugin({"enabled": True, "downloaders": ["one"], "max_capacity_gb": 5})
+    return instance
+
+
+def test_failed_pause_never_triggers_resume(running_plugin, monkeypatch):
+    items = [
+        payload("kept", "downloading", 3),
+        payload("new", "queuedDL", 4, added=2),
+        payload("waiting", "stoppedDL", 2),
+        payload("outside_scope", "stoppedDL", 1, tags="OTHER"),
+    ]
+    downloader = Mock()
+    downloader.get_torrents.return_value = (items, False)
+    downloader.stop_torrents.return_value = False
+    services = Mock(return_value={"one": SimpleNamespace(
+        instance=downloader, config=SimpleNamespace(path_mapping=[]),
+    )})
+    monkeypatch.setattr(plugin.DownloaderHelper, "get_services", services)
+    monkeypatch.setattr(plugin.settings, "TORRENT_TAG", "MOVIEPILOT")
+    running_plugin.manage_queue()
+    downloader.stop_torrents.assert_called_once_with(ids=["new"])
+    downloader.start_torrents.assert_not_called()
+    downloader.stop_torrents.reset_mock()
+    downloader.stop_torrents.return_value = True
+    updated = [dict(item, state="stoppedDL") if item["hash"] == "new" else item for item in items]
+    downloader.get_torrents.side_effect = [(items, False), (updated, False)]
+    running_plugin.manage_queue()
+    downloader.start_torrents.assert_called_once_with(ids=["waiting"])
+
+
+def test_confirmed_dead_seed_is_excluded_from_fallback(running_plugin, monkeypatch):
+    running_plugin._config.update(enable_dead_seed_detection=True, dead_seed_action="pause")
+    record = {"candidates": {"old": 1}, "confirmed": []}
+    running_plugin.get_data.return_value = record
+    downloader = Mock()
+    raw = payload("old", "stalledDL", 8)
+    raw["num_complete"] = 0
+    downloader.get_torrents.side_effect = [
+        ([raw], False), ([dict(raw, state="stoppedDL")], False),
+    ]
+    downloader.set_torrents_tag.return_value = True
+    downloader.stop_torrents.return_value = True
+    monkeypatch.setattr(running_plugin, "save_data", lambda key, value: record.update(value))
+    monkeypatch.setattr(plugin.settings, "TORRENT_TAG", "MOVIEPILOT")
+    monkeypatch.setattr(plugin.DownloaderHelper, "get_services", lambda *_, **__: {
+        "one": SimpleNamespace(instance=downloader, config=SimpleNamespace(path_mapping=[])),
+    })
+    running_plugin.manage_queue()
+    downloader.set_torrents_tag.assert_called_once_with(ids=["old"], tags=["死种"])
+    downloader.stop_torrents.assert_called_once_with(ids=["old"])
+    downloader.start_torrents.assert_not_called()
+    assert record["confirmed"] == ["old"]
+
+
+def test_v3_lifecycle_and_one_shot(monkeypatch):
+    instance = QbSmartQueue()
+    register = Mock(return_value=True)
+    cancel = Mock()
+    run = Mock()
+    save = Mock()
+    monkeypatch.setattr(plugin.scheduler, "add_plugin_once_job", register)
+    monkeypatch.setattr(plugin.scheduler, "remove_plugin_once_job", cancel)
+    monkeypatch.setattr(instance, "_run_queue", run)
+    monkeypatch.setattr(instance, "update_config", save)
+    config = {"enabled": False, "onlyonce": True, "downloaders": ["one"]}
+    instance.init_plugin(config)
+    assert not instance.get_state()
+    assert instance.get_service() == []
+    assert QbSmartQueue.get_command()[0]["event"] == EventType.PluginAction
+    callback = register.call_args.args[2]
+    callback()
+    callback()
+    run.assert_called_once()
+    assert save.call_args.args[0]["onlyonce"] is False
+    instance.init_plugin(config)
+    instance.stop_service()
+    cancel.assert_called_once_with("QbSmartQueue", "run_once")
+    callback()
+    run.assert_called_once()
+
+
+def test_path_mapping_chooses_deepest_match():
+    paths = [("/mnt/all", "D:\\downloads"), ("/mnt/special", "D:\\downloads\\tv")]
+    assert QbSmartQueue._storage_path("D:/downloads/tv/show", paths) == "/mnt/special/show"
+    assert QbSmartQueue._storage_path("D:/downloads2/show", paths) == "D:/downloads2/show"

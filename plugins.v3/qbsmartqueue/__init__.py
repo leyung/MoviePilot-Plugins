@@ -1,0 +1,362 @@
+"""MoviePilot V3 的 qBittorrent 智能体积调度插件。"""
+
+from dataclasses import replace
+from ntpath import normpath as normalize_windows_path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from posixpath import normpath as normalize_posix_path
+from threading import Lock
+from time import time
+
+from apscheduler.triggers.cron import CronTrigger
+
+from app.schemas.system import TransferDirectoryConf
+from app.schemas.types import EventType, MessageType, SystemConfigKey
+from app.sdk import scheduler
+from app.sdk.config import settings
+from app.sdk.events import Event, eventmanager
+from app.sdk.logging import logger
+from app.sdk.plugin import _PluginBase
+from app.sdk.services import DownloaderHelper, ServiceConfigHelper
+
+from .queue import (
+    ACTIVE_STATES, DEFAULTS, GIB, PAUSED_STATES, DiskBudget, Torrent,
+    choose_starts, choose_stops, normalize_config,
+)
+
+_DESCRIPTION = "按剩余下载体积调度 qBittorrent 队列，支持加权排序、磁盘保护和死种检测"
+
+
+class QbSmartQueue(_PluginBase):
+    plugin_name = "qBittorrent 智能体积调度"
+    plugin_desc = _DESCRIPTION
+    plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Qbittorrent_A.png"
+    plugin_version = "3.0.0"
+    plugin_author = "leyung"
+    author_url = "https://github.com/leyung"
+    project_url = "https://github.com/leyung/MoviePilot-Plugins"
+    plugin_config_prefix = "qbsmartqueue_"
+    plugin_order = 5
+    auth_level = 2
+
+    _run_lock = Lock()
+    _once_id = "run_once"
+
+    def __init__(self):
+        super().__init__()
+        self._config = normalize_config({})
+        self._running = False
+        self._cron = None
+
+    def init_plugin(self, config: dict | None = None) -> None:
+        """读取配置，使用宿主调度器登记一次性运行。"""
+        self.stop_service()
+        self._config = normalize_config(config or {})
+        try:
+            self._cron = CronTrigger.from_crontab(self._config["cron"], timezone=settings.TZ)
+        except ValueError as error:
+            self._cron = None
+            logger.warning(f"[{self.plugin_name}] Cron 配置无效，定时服务未注册：{error}")
+        self._running = True
+        if self._config["onlyonce"] and self._config["downloaders"]:
+            scheduled = scheduler.add_plugin_once_job(
+                type(self).__name__, self._once_id, self._run_once,
+                f"{self.plugin_name}立即运行一次", delay_seconds=3,
+            )
+            if not scheduled:
+                logger.warning(f"[{self.plugin_name}] 宿主调度器尚未就绪，请就绪后重新保存配置")
+
+    def _run_once(self) -> None:
+        with self._run_lock:
+            if self._running and self._config["onlyonce"]:
+                self._config["onlyonce"] = False
+                self.update_config(self._config)
+                self._run_queue()
+
+    def get_state(self) -> bool:
+        return self._running and self._config["enabled"] and bool(self._config["downloaders"])
+
+    @staticmethod
+    def get_command() -> list[dict]:
+        return [{
+            "cmd": "/smart_queue",
+            "event": EventType.PluginAction,
+            "desc": "立即执行 qBittorrent 智能体积调度",
+            "category": "qBittorrent",
+            "data": {"action": "smart_queue"},
+        }]
+
+    def get_service(self) -> list[dict]:
+        if not self.get_state() or self._cron is None:
+            return []
+        return [{
+            "id": "QbSmartQueue",
+            "name": self.plugin_name,
+            "trigger": self._cron,
+            "func": self.manage_queue,
+            "kwargs": {},
+        }]
+
+    def get_api(self) -> list[dict]:
+        return []
+
+    def get_page(self) -> list[dict]:
+        return []
+
+    @eventmanager.register(EventType.PluginAction)
+    def handle_command(self, event: Event) -> None:
+        if event and (event.event_data or {}).get("action") == "smart_queue":
+            self.manage_queue()
+
+    @eventmanager.register(EventType.DownloadAdded)
+    def on_download_added(self, event: Event) -> None:
+        # 多个下载器可能使用同一块磁盘，每个触发周期都需要完整快照。
+        self.manage_queue()
+
+    def manage_queue(self) -> None:
+        with self._run_lock:
+            if self.get_state():
+                self._run_queue()
+
+    def stop_service(self) -> None:
+        with self._run_lock:
+            self._running = False
+        if self._config["onlyonce"]:
+            scheduler.remove_plugin_once_job(type(self).__name__, self._once_id)
+
+    def _run_queue(self) -> None:
+        config = self._config
+        names = config["downloaders"]
+        services = DownloaderHelper().get_services(type_filter="qbittorrent", name_filters=names)
+        if not services:
+            logger.warning(f"[{self.plugin_name}] 所选 qBittorrent 下载器当前不可用")
+            return
+        tags = frozenset(tag.strip() for tag in (settings.TORRENT_TAG or "").split(",") if tag.strip())
+        if config["mponly"] and not tags:
+            logger.warning(f"[{self.plugin_name}] 已启用标签筛选，但 MoviePilot 种子标签为空")
+            return
+        required_tags = tags if config["mponly"] else frozenset()
+        disks = DiskBudget(config["download_paths"], int(config["min_free_gb"] * GIB))
+        for path in disks.unavailable:
+            logger.warning(f"[{self.plugin_name}] 无法读取监控目录空间：{path}")
+
+        snapshots = {}
+        for name, service in services.items():
+            try:
+                snapshots[name] = self._fetch(service)
+            except Exception:
+                logger.exception(f"[{name}] 读取 qBittorrent 队列失败")
+
+        blocked = set()
+        for name, torrents in snapshots.items():
+            service = services[name]
+            actions = {}
+            dead = set()
+            try:
+                managed = [t for t in torrents if required_tags <= t.tags]
+                dead, newly_dead = self._observe_dead(name, service, managed)
+                active = [t for t in managed if t.state in ACTIVE_STATES]
+                waiting = [t for t in managed if t.state in PAUSED_STATES and t.hash not in dead]
+                dead_stops = [
+                    t for t in active if t.hash in dead and t.looks_dead
+                    and config["dead_seed_action"] == "pause"
+                ]
+                dead_stop_hashes = {t.hash for t in dead_stops}
+                actions = choose_stops(
+                    [t for t in active if t.hash not in dead_stop_hashes], waiting, disks, config,
+                )
+                actions["已确认死种，暂停"] = dead_stops
+                stop_ids = list(dict.fromkeys(t.hash for batch in actions.values() for t in batch))
+                if newly_dead:
+                    self._report(name, {"确认死种": newly_dead})
+                if stop_ids:
+                    accepted = service.instance.stop_torrents(ids=stop_ids)
+                    updated = self._fetch(service)
+                    snapshots[name] = updated
+                    after = {t.hash: t.state for t in updated}
+                    self._report(name, {
+                        reason: [t for t in batch if after.get(t.hash) in PAUSED_STATES]
+                        for reason, batch in actions.items()
+                    })
+                    if not accepted or any(after.get(h) in ACTIVE_STATES for h in stop_ids):
+                        blocked.add(name)
+                        logger.warning(f"[{name}] 暂停结果尚未确认，本轮跳过放行")
+            except Exception:
+                blocked.add(name)
+                logger.exception(f"[{name}] 调度暂停阶段失败，本轮跳过放行")
+
+        # 现有活跃种子（包括其他标签及强制下载）和本轮放行共同消耗磁盘预算。
+        for torrents in snapshots.values():
+            for torrent in torrents:
+                if torrent.state in ACTIVE_STATES:
+                    disks.reserve(torrent)
+
+        for name, torrents in snapshots.items():
+            if name in blocked:
+                continue
+            try:
+                managed = [t for t in torrents if required_tags <= t.tags]
+                active = [t for t in managed if t.state in ACTIVE_STATES]
+                confirmed = self._confirmed(name) if config["enable_dead_seed_detection"] else set()
+                waiting = [t for t in managed if t.state in PAUSED_STATES and t.hash not in confirmed]
+                starts, skipped, oversized = choose_starts(active, waiting, disks, config)
+                if skipped:
+                    logger.info(f"[{name}] 磁盘空间不足或不可读，跳过 {len(skipped)} 个任务")
+                if starts:
+                    if services[name].instance.start_torrents(ids=[t.hash for t in starts]):
+                        self._report(name, {
+                            "请求放行": [t for t in starts if t != oversized],
+                            "防死锁放行": [oversized] if oversized else [],
+                        })
+                    else:
+                        logger.warning(f"[{name}] qBittorrent 未确认放行请求")
+            except Exception:
+                logger.exception(f"[{name}] 调度放行阶段失败")
+
+    @staticmethod
+    def _fetch(service) -> list[Torrent]:
+        data, failed = service.instance.get_torrents()
+        if failed:
+            raise RuntimeError("qBittorrent 查询失败")
+        mappings = service.config.path_mapping or []
+        torrents = []
+        for item in data:
+            if item.get("hash"):
+                torrent = Torrent.from_qb(item)
+                path = QbSmartQueue._storage_path(torrent.path, mappings)
+                torrents.append(replace(torrent, path=path))
+        return torrents
+
+    @staticmethod
+    def _storage_path(save_path: str, mappings: list) -> str:
+        """使用下载器的路径映射将远端保存路径转成本地监控路径。"""
+        best_match = None
+        for local_root, remote_root in mappings:
+            if PureWindowsPath(remote_root).drive or "\\" in remote_root:
+                remote = PureWindowsPath(normalize_windows_path(remote_root))
+                target = PureWindowsPath(normalize_windows_path(save_path))
+            else:
+                remote = PurePosixPath(normalize_posix_path(remote_root))
+                target = PurePosixPath(normalize_posix_path(save_path))
+            if not remote.is_absolute():
+                continue
+            if target.is_relative_to(remote) and (
+                best_match is None or len(remote.parts) > best_match[0]
+            ):
+                local = Path(local_root.removeprefix("local:"), *target.relative_to(remote).parts)
+                best_match = len(remote.parts), local
+        return str(best_match[1]) if best_match else save_path
+
+    def _dead_state(self, name: str) -> dict:
+        state = self.get_data(f"dead_seed_state:{name}")
+        return state if isinstance(state, dict) else {}
+
+    def _confirmed(self, name: str) -> set[str]:
+        return set(self._dead_state(name).get("confirmed", []))
+
+    def _observe_dead(self, name: str, service, torrents: list[Torrent]) -> tuple[set, list[Torrent]]:
+        """持续观察死种，按下载器隔离并持久化候选及确认信息。"""
+        config = self._config
+        if not config["enable_dead_seed_detection"]:
+            return set(), []
+        previous = self._dead_state(name)
+        seen = {t.hash for t in torrents}
+        confirmed = set(previous.get("confirmed", [])) & seen
+        candidates = {}
+        newly_confirmed = []
+        now = time()
+        wait_seconds = config["dead_seed_confirmed_hours"] * 3600
+
+        for t in torrents:
+            if t.hash in confirmed:
+                if t.state in ACTIVE_STATES and (t.complete or t.speed > 0 or (t.seeders or 0) > 0):
+                    confirmed.remove(t.hash)
+                continue
+            if not t.looks_dead:
+                continue
+            since = previous.get("candidates", {}).get(t.hash, now)
+            candidates[t.hash] = since
+            if now - since >= wait_seconds:
+                newly_confirmed.append(t)
+
+        tag = config["dead_seed_tag"]
+        if newly_confirmed and tag and not service.instance.set_torrents_tag(
+            ids=[t.hash for t in newly_confirmed], tags=[tag],
+        ):
+            logger.warning(f"[{name}] 死种标签写入失败，下轮重试")
+            newly_confirmed = []
+        for t in newly_confirmed:
+            confirmed.add(t.hash)
+            candidates.pop(t.hash)
+        current = {"confirmed": sorted(confirmed), "candidates": candidates}
+        if current != previous:
+            self.save_data(f"dead_seed_state:{name}", current)
+        return confirmed, newly_confirmed
+
+    def _report(self, downloader: str, actions: dict[str, list[Torrent]]) -> None:
+        lines = [
+            f"{action} {len(items)} 个：{', '.join(t.name for t in items[:5])}"
+            for action, items in actions.items() if items
+        ]
+        if not lines:
+            return
+        logger.info(f"[{downloader}] {'；'.join(lines)}")
+        if self._config["notify"]:
+            try:
+                self.post_message(
+                    mtype=MessageType.SiteMessage, title=self.plugin_name,
+                    text="\n".join([f"下载器 {downloader}", *lines]),
+                )
+            except Exception:
+                logger.exception(f"[{downloader}] 发送调度通知失败")
+
+    def get_form(self) -> tuple[list[dict], dict]:
+        downloaders = [
+            {"title": name, "value": name}
+            for name, item in DownloaderHelper().get_configs().items()
+            if item.type == "qbittorrent"
+        ]
+        directories = ServiceConfigHelper.get_configs(SystemConfigKey.Directories, TransferDirectoryConf)
+        paths = sorted({
+            path for directory in directories
+            if directory.storage == "local"
+            and (path := (directory.download_path or "").removeprefix("local:"))
+            and Path(path).is_absolute()
+        })
+        groups = [
+            [("enabled", "启用插件", "VSwitch", {}),
+             ("notify", "发送通知", "VSwitch", {}),
+             ("onlyonce", "立即运行一次", "VSwitch", {})],
+            [("downloaders", "下载器", "VSelect", {"items": downloaders, "multiple": True, "chips": True}),
+             ("cron", "执行周期", "VCronField", {})],
+            [("mponly", "仅 MoviePilot 任务", "VSwitch", {}),
+             ("max_capacity_gb", "最大并发下载体积 (GiB)", "VTextField", {"min": 0, "step": "any"})],
+            [(key, label, "VTextField", {"min": 0, "max": 10, "step": "any"})
+             for key, label in (("weight_wait", "等待时间权重"), ("weight_size", "体积权重"),
+                                ("weight_seeders", "做种数权重"), ("weight_progress", "完成度权重"))],
+            [("enable_low_speed_tolerance", "低速种子宽容", "VSwitch", {}),
+             ("low_speed_threshold_kib", "低速阈值 (KiB/s)", "VTextField", {"min": 0, "step": "any"}),
+             ("low_speed_stalled_only", "仅 stalledDL 生效", "VSwitch", {})],
+            [("download_paths", "监控下载目录", "VCombobox",
+              {"multiple": True, "chips": True, "clearable": True, "items": paths,
+               "hint": "选择下载目录，或输入本地绝对路径后按回车", "persistent-hint": True}),
+             ("min_free_gb", "最低磁盘剩余空间 (GiB)", "VTextField", {"min": 0, "step": "any"})],
+            [("enable_dead_seed_detection", "启用死种检测", "VSwitch", {}),
+             ("dead_seed_confirmed_hours", "确认阈值（小时）", "VTextField", {"min": 0, "step": "any"}),
+             ("dead_seed_action", "确认后动作", "VSelect", {"items": [
+                 {"title": "仅通知", "value": "notify"}, {"title": "暂停", "value": "pause"},
+             ]}),
+             ("dead_seed_tag", "qBittorrent 标签", "VTextField", {"clearable": True})],
+        ]
+        rows = []
+        for group in groups:
+            columns = []
+            for key, label, component, extra in group:
+                props = {"model": key, "label": label, **extra}
+                if "min" in extra:
+                    props["type"] = "number"
+                columns.append({
+                    "component": "VCol", "props": {"cols": 12, "md": 12 // len(group)},
+                    "content": [{"component": component, "props": props}],
+                })
+            rows.append({"component": "VRow", "content": columns})
+        return [{"component": "VForm", "content": rows}], normalize_config(DEFAULTS)

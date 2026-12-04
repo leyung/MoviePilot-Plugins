@@ -1,0 +1,16 @@
+{
+  "QbSmartQueue": {
+    "name": "qBittorrent 智能体积调度",
+    "description": "按剩余下载体积调度 qBittorrent 队列，支持加权排序、磁盘保护和死种检测",
+    "labels": "下载管理,qBittorrent,队列,磁盘保护",
+    "version": "3.0.0",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Qbittorrent_A.png",
+    "author": "leyung",
+    "level": 2,
+    "system_version": ">=3.2.12,<4",
+    "release": false,
+    "history": {
+      "v3.0.0": "按 MoviePilot V3 SDK 重写体积调度、磁盘保护、死种检测与通知。"
+    }
+  }
+}

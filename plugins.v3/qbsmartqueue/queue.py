@@ -25,6 +25,7 @@ DEFAULTS = {
     "weight_seeders": 3,
     "weight_progress": 2,
     "mponly": True,
+    "exclude_tags": [],
     "enable_low_speed_tolerance": True,
     "low_speed_threshold_kib": 100,
     "low_speed_stalled_only": False,
@@ -60,9 +61,12 @@ def normalize_config(saved: dict) -> dict:
             config[key] = number
         elif isinstance(default, list):
             values = [value] if isinstance(value, str) else value
-            config[key] = list(dict.fromkeys(
-                item.strip() for item in values if isinstance(item, str) and item.strip()
-            )) if isinstance(values, (list, tuple)) else []
+            if not isinstance(values, (list, tuple)):
+                values = []
+            items = [item for item in values if isinstance(item, str)]
+            if key == "exclude_tags":
+                items = [tag for item in items for tag in item.split(",")]
+            config[key] = list(dict.fromkeys(item.strip() for item in items if item.strip()))
         else:
             if key == "dead_seed_tag" and value is None:
                 value = ""

@@ -142,6 +142,67 @@ def test_confirmed_dead_seed_is_excluded_from_fallback(running_plugin, monkeypat
     assert record["confirmed"] == ["old"]
 
 
+def test_excluded_tags_skip_actions_and_queue_capacity(running_plugin, monkeypatch):
+    running_plugin.init_plugin({
+        "enabled": True, "downloaders": ["one"], "max_capacity_gb": 5,
+        "exclude_tags": [" 手动 ", "保留, 手动", ""],
+        "enable_dead_seed_detection": True, "dead_seed_action": "pause",
+    })
+    ignored_active = payload("ignored_active", "stalledDL", 8, tags="MOVIEPILOT, 手动")
+    ignored_active["num_complete"] = 0
+    running_plugin.get_data.return_value = {"candidates": {"ignored_active": 1}, "confirmed": []}
+    downloader = Mock()
+    downloader.get_torrents.return_value = ([
+        ignored_active,
+        payload("ignored_stopped", "stoppedDL", 1, tags="MOVIEPILOT, 保留"),
+        payload("eligible", "stoppedDL", 5, tags="MOVIEPILOT, 手动下载"),
+    ], False)
+    monkeypatch.setattr(plugin.settings, "TORRENT_TAG", "MOVIEPILOT")
+    monkeypatch.setattr(plugin.DownloaderHelper, "get_services", lambda *_, **__: {
+        "one": SimpleNamespace(instance=downloader, config=SimpleNamespace(path_mapping=[])),
+    })
+
+    assert running_plugin._config["exclude_tags"] == ["手动", "保留"]
+    running_plugin.manage_queue()
+
+    downloader.stop_torrents.assert_not_called()
+    downloader.set_torrents_tag.assert_not_called()
+    downloader.start_torrents.assert_called_once_with(ids=["eligible"])
+
+
+def test_excluded_active_torrent_reserves_disk_without_being_paused(
+    running_plugin, tmp_path, monkeypatch,
+):
+    path = str(tmp_path)
+    running_plugin.init_plugin({
+        "enabled": True, "downloaders": ["one"], "max_capacity_gb": 5,
+        "exclude_tags": "手动", "mponly": False, "download_paths": [path],
+        "min_free_gb": 5,
+    })
+    ignored = payload("ignored", "downloading", 6, tags="手动", path=path)
+    waiting = payload("waiting", "stoppedDL", 1, path=path)
+    downloader = Mock()
+    downloader.get_torrents.return_value = ([ignored, waiting], False)
+    monkeypatch.setattr(plugin.DownloaderHelper, "get_services", lambda *_, **__: {
+        "one": SimpleNamespace(instance=downloader, config=SimpleNamespace(path_mapping=[])),
+    })
+    monkeypatch.setattr(queue, "disk_usage", lambda _: SimpleNamespace(free=10 * queue.GIB))
+    running_plugin.manage_queue()
+    downloader.stop_torrents.assert_not_called()
+    downloader.start_torrents.assert_not_called()
+    assert running_plugin._last_run[1][0].disk_skipped == 1
+
+    monkeypatch.setattr(queue, "disk_usage", lambda _: SimpleNamespace(free=4 * queue.GIB))
+    downloader.get_torrents.side_effect = [
+        ([ignored, dict(waiting, state="downloading")], False),
+        ([ignored, waiting], False),
+    ]
+    downloader.stop_torrents.return_value = True
+    running_plugin.manage_queue()
+    downloader.stop_torrents.assert_called_once_with(ids=["waiting"])
+    downloader.start_torrents.assert_not_called()
+
+
 def test_v3_lifecycle_and_one_shot(monkeypatch):
     instance = QbSmartQueue()
     register = Mock(return_value=True)

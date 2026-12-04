@@ -43,7 +43,7 @@ class QbSmartQueue(_PluginBase):
     plugin_name = "qBittorrent 智能体积调度"
     plugin_desc = _DESCRIPTION
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Qbittorrent_A.png"
-    plugin_version = "3.0.1"
+    plugin_version = "3.0.2"
     plugin_author = "leyung"
     author_url = "https://github.com/leyung"
     project_url = "https://github.com/leyung/MoviePilot-Plugins"
@@ -216,6 +216,11 @@ class QbSmartQueue(_PluginBase):
             logger.warning(f"[{self.plugin_name}] 已启用标签筛选，但 MoviePilot 种子标签为空")
             return
         required_tags = tags if config["mponly"] else frozenset()
+        exclude_tags = frozenset(config["exclude_tags"])
+
+        def is_managed(torrent: Torrent) -> bool:
+            return required_tags <= torrent.tags and exclude_tags.isdisjoint(torrent.tags)
+
         disks = DiskBudget(config["download_paths"], int(config["min_free_gb"] * GIB))
         for path in disks.unavailable:
             logger.warning(f"[{self.plugin_name}] 无法读取监控目录空间：{path}")
@@ -233,7 +238,7 @@ class QbSmartQueue(_PluginBase):
             service = services[name]
             result = results[name]
             try:
-                managed = [t for t in torrents if required_tags <= t.tags]
+                managed = [t for t in torrents if is_managed(t)]
                 active = [t for t in managed if t.state in ACTIVE_STATES]
                 result.queue = (
                     len(active),
@@ -274,7 +279,7 @@ class QbSmartQueue(_PluginBase):
                 blocked.add(name)
                 logger.exception(f"[{name}] 调度暂停阶段失败，本轮跳过放行")
 
-        # 现有活跃种子（包括其他标签及强制下载）和本轮放行共同消耗磁盘预算。
+        # 跳过调度的活跃种子也会继续写盘，和其他活跃种子一起预留空间。
         for torrents in snapshots.values():
             for torrent in torrents:
                 if torrent.state in ACTIVE_STATES:
@@ -286,7 +291,7 @@ class QbSmartQueue(_PluginBase):
             result = results[name]
             result.status = "已完成"
             try:
-                managed = [t for t in torrents if required_tags <= t.tags]
+                managed = [t for t in torrents if is_managed(t)]
                 active = [t for t in managed if t.state in ACTIVE_STATES]
                 confirmed = self._confirmed(name) if config["enable_dead_seed_detection"] else set()
                 waiting = [t for t in managed if t.state in PAUSED_STATES and t.hash not in confirmed]
@@ -426,6 +431,10 @@ class QbSmartQueue(_PluginBase):
              ("cron", "执行周期", "VCronField", {})],
             [("mponly", "仅 MoviePilot 任务", "VSwitch", {}),
              ("max_capacity_gb", "最大并发下载体积 (GiB)", "VTextField", {"min": 0, "step": "any"})],
+            [("exclude_tags", "跳过调度的种子标签", "VCombobox",
+              {"multiple": True, "chips": True, "clearable": True, "delimiters": [","],
+               "hint": "填写 qBittorrent 标签，按回车添加。命中任一标签即跳过调度。",
+               "persistent-hint": True})],
             [(key, label, "VTextField", {"min": 0, "max": 10, "step": "any"})
              for key, label in (("weight_wait", "等待时间权重"), ("weight_size", "体积权重"),
                                 ("weight_seeders", "做种数权重"), ("weight_progress", "完成度权重"))],

@@ -97,15 +97,25 @@ def test_failed_pause_never_triggers_resume(running_plugin, monkeypatch):
     )})
     monkeypatch.setattr(plugin.DownloaderHelper, "get_services", services)
     monkeypatch.setattr(plugin.settings, "TORRENT_TAG", "MOVIEPILOT")
+    assert "尚未执行调度" in running_plugin.get_page()[0]["props"]["text"]
+    services.assert_not_called()
     running_plugin.manage_queue()
     downloader.stop_torrents.assert_called_once_with(ids=["new"])
     downloader.start_torrents.assert_not_called()
+    row = running_plugin.get_page()[1]["content"][1]["content"][0]["content"]
+    assert [cell["text"] for cell in row] == [
+        "one", "暂停结果未确认", "2", "1", "7.00 GiB", "0", "0", "0",
+    ]
     downloader.stop_torrents.reset_mock()
     downloader.stop_torrents.return_value = True
     updated = [dict(item, state="stoppedDL") if item["hash"] == "new" else item for item in items]
     downloader.get_torrents.side_effect = [(items, False), (updated, False)]
     running_plugin.manage_queue()
     downloader.start_torrents.assert_called_once_with(ids=["waiting"])
+    row = running_plugin.get_page()[1]["content"][1]["content"][0]["content"]
+    assert [cell["text"] for cell in row] == [
+        "one", "已完成", "2", "1", "7.00 GiB", "1", "1", "0",
+    ]
 
 
 def test_confirmed_dead_seed_is_excluded_from_fallback(running_plugin, monkeypatch):

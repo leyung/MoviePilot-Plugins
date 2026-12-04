@@ -1,6 +1,7 @@
 """MoviePilot V3 的 qBittorrent 智能体积调度插件。"""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import datetime
 from ntpath import normpath as normalize_windows_path
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from posixpath import normpath as normalize_posix_path
@@ -26,11 +27,23 @@ from .queue import (
 _DESCRIPTION = "按剩余下载体积调度 qBittorrent 队列，支持加权排序、磁盘保护和死种检测"
 
 
+@dataclass
+class _DownloaderResult:
+    """记录一轮调度的队列统计与操作结果。"""
+
+    name: str
+    status: str = "下载器不可用"
+    queue: tuple[int, int, int] | None = None
+    paused: int = 0
+    started: int = 0
+    disk_skipped: int = 0
+
+
 class QbSmartQueue(_PluginBase):
     plugin_name = "qBittorrent 智能体积调度"
     plugin_desc = _DESCRIPTION
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Qbittorrent_A.png"
-    plugin_version = "3.0.0"
+    plugin_version = "3.0.1"
     plugin_author = "leyung"
     author_url = "https://github.com/leyung"
     project_url = "https://github.com/leyung/MoviePilot-Plugins"
@@ -46,17 +59,24 @@ class QbSmartQueue(_PluginBase):
         self._config = normalize_config({})
         self._running = False
         self._cron = None
+        self._last_run: tuple[datetime, tuple[_DownloaderResult, ...]] | None = None
 
     def init_plugin(self, config: dict | None = None) -> None:
         """读取配置，使用宿主调度器登记一次性运行。"""
         self.stop_service()
         self._config = normalize_config(config or {})
+        self._last_run = None
         try:
             self._cron = CronTrigger.from_crontab(self._config["cron"], timezone=settings.TZ)
         except ValueError as error:
             self._cron = None
             logger.warning(f"[{self.plugin_name}] Cron 配置无效，定时服务未注册：{error}")
         self._running = True
+        enabled = "已启用" if self._config["enabled"] else "未启用"
+        logger.info(
+            f"{self.plugin_name} v{self.plugin_version} 已加载，{enabled}，"
+            f"配置了 {len(self._config['downloaders'])} 个下载器"
+        )
         if self._config["onlyonce"] and self._config["downloaders"]:
             scheduled = scheduler.add_plugin_once_job(
                 type(self).__name__, self._once_id, self._run_once,
@@ -100,7 +120,52 @@ class QbSmartQueue(_PluginBase):
         return []
 
     def get_page(self) -> list[dict]:
-        return []
+        """显示缓存的调度结果，打开详情时无需连接下载器。"""
+        config = self._config
+        if not config["downloaders"]:
+            state = "尚未配置下载器，请在插件设置中选择 qBittorrent 下载器。"
+        elif not self.get_state():
+            state = "自动调度未启用，可在插件设置中启用或执行一次。"
+        elif self._cron is None:
+            state = "Cron 表达式无效，请在插件设置中修正。"
+        else:
+            state = f"自动调度已启用，执行周期 {config['cron']}。"
+        last_run = self._last_run
+        summary = "本次加载后尚未执行调度。"
+        if last_run is not None:
+            finished, results = last_run
+            summary = f"最近调度结束于 {finished:%Y-%m-%d %H:%M:%S %Z}。"
+        page = [{"component": "VAlert", "props": {
+            "type": "info", "variant": "tonal", "text": f"{state} {summary}",
+        }}]
+        if last_run is None:
+            return page
+
+        headers = ("下载器", "本轮结果", "调度前活跃", "调度前等待", "调度前活跃剩余",
+                   "已暂停", "请求放行", "磁盘空间跳过")
+        rows = []
+        for item in results:
+            queue = ("—", "—", "—")
+            if item.queue is not None:
+                active, waiting, remaining = item.queue
+                queue = (str(active), str(waiting), f"{remaining / GIB:.2f} GiB")
+            values = (item.name, item.status, *queue, item.paused, item.started, item.disk_skipped)
+            rows.append({
+                "component": "tr",
+                "content": [{"component": "td", "text": str(value)} for value in values],
+            })
+        page.append({
+            "component": "VTable",
+            "props": {"density": "compact", "class": "mt-4"},
+            "content": [
+                {"component": "thead", "content": [{
+                    "component": "tr",
+                    "content": [{"component": "th", "text": title} for title in headers],
+                }]},
+                {"component": "tbody", "content": rows},
+            ],
+        })
+        return page
 
     @eventmanager.register(EventType.PluginAction)
     def handle_command(self, event: Event) -> None:
@@ -124,6 +189,20 @@ class QbSmartQueue(_PluginBase):
             scheduler.remove_plugin_once_job(type(self).__name__, self._once_id)
 
     def _run_queue(self) -> None:
+        results = {name: _DownloaderResult(name) for name in self._config["downloaders"]}
+        try:
+            self._schedule_queue(results)
+        except Exception:
+            for item in results.values():
+                item.status = "调度失败"
+            logger.exception(f"[{self.plugin_name}] 调度失败")
+        finally:
+            timezone = self._cron.timezone if self._cron else None
+            self._last_run = datetime.now().astimezone(timezone), tuple(results.values())
+            statuses = "、".join(f"{item.name} {item.status}" for item in results.values())
+            logger.info(f"[{self.plugin_name}] 调度结束，{statuses}")
+
+    def _schedule_queue(self, results: dict[str, _DownloaderResult]) -> None:
         config = self._config
         names = config["downloaders"]
         services = DownloaderHelper().get_services(type_filter="qbittorrent", name_filters=names)
@@ -132,6 +211,8 @@ class QbSmartQueue(_PluginBase):
             return
         tags = frozenset(tag.strip() for tag in (settings.TORRENT_TAG or "").split(",") if tag.strip())
         if config["mponly"] and not tags:
+            for name in services:
+                results[name].status = "MoviePilot 种子标签为空"
             logger.warning(f"[{self.plugin_name}] 已启用标签筛选，但 MoviePilot 种子标签为空")
             return
         required_tags = tags if config["mponly"] else frozenset()
@@ -144,17 +225,22 @@ class QbSmartQueue(_PluginBase):
             try:
                 snapshots[name] = self._fetch(service)
             except Exception:
+                results[name].status = "读取队列失败"
                 logger.exception(f"[{name}] 读取 qBittorrent 队列失败")
 
         blocked = set()
         for name, torrents in snapshots.items():
             service = services[name]
-            actions = {}
-            dead = set()
+            result = results[name]
             try:
                 managed = [t for t in torrents if required_tags <= t.tags]
-                dead, newly_dead = self._observe_dead(name, service, managed)
                 active = [t for t in managed if t.state in ACTIVE_STATES]
+                result.queue = (
+                    len(active),
+                    sum(t.state in PAUSED_STATES for t in managed),
+                    sum(t.left for t in active),
+                )
+                dead, newly_dead = self._observe_dead(name, service, managed)
                 waiting = [t for t in managed if t.state in PAUSED_STATES and t.hash not in dead]
                 dead_stops = [
                     t for t in active if t.hash in dead and t.looks_dead
@@ -173,14 +259,18 @@ class QbSmartQueue(_PluginBase):
                     updated = self._fetch(service)
                     snapshots[name] = updated
                     after = {t.hash: t.state for t in updated}
-                    self._report(name, {
+                    confirmed_stops = {
                         reason: [t for t in batch if after.get(t.hash) in PAUSED_STATES]
                         for reason, batch in actions.items()
-                    })
+                    }
+                    result.paused = sum(len(batch) for batch in confirmed_stops.values())
+                    self._report(name, confirmed_stops)
                     if not accepted or any(after.get(h) in ACTIVE_STATES for h in stop_ids):
+                        result.status = "暂停结果未确认"
                         blocked.add(name)
                         logger.warning(f"[{name}] 暂停结果尚未确认，本轮跳过放行")
             except Exception:
+                result.status = "暂停阶段失败"
                 blocked.add(name)
                 logger.exception(f"[{name}] 调度暂停阶段失败，本轮跳过放行")
 
@@ -193,23 +283,29 @@ class QbSmartQueue(_PluginBase):
         for name, torrents in snapshots.items():
             if name in blocked:
                 continue
+            result = results[name]
+            result.status = "已完成"
             try:
                 managed = [t for t in torrents if required_tags <= t.tags]
                 active = [t for t in managed if t.state in ACTIVE_STATES]
                 confirmed = self._confirmed(name) if config["enable_dead_seed_detection"] else set()
                 waiting = [t for t in managed if t.state in PAUSED_STATES and t.hash not in confirmed]
                 starts, skipped, oversized = choose_starts(active, waiting, disks, config)
+                result.disk_skipped = len(skipped)
                 if skipped:
                     logger.info(f"[{name}] 磁盘空间不足或不可读，跳过 {len(skipped)} 个任务")
                 if starts:
                     if services[name].instance.start_torrents(ids=[t.hash for t in starts]):
+                        result.started = len(starts)
                         self._report(name, {
                             "请求放行": [t for t in starts if t != oversized],
                             "防死锁放行": [oversized] if oversized else [],
                         })
                     else:
+                        result.status = "放行请求未确认"
                         logger.warning(f"[{name}] qBittorrent 未确认放行请求")
             except Exception:
+                result.status = "放行阶段失败"
                 logger.exception(f"[{name}] 调度放行阶段失败")
 
     @staticmethod

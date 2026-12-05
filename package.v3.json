@@ -14,5 +14,24 @@
       "v3.0.1": "新增调度详情页，加载时写入插件日志，解决首次查看日志时日志文件尚未生成的问题。",
       "v3.0.0": "按 MoviePilot V3 SDK 重写体积调度、磁盘保护、死种检测与通知。"
     }
+  },
+  "QbFileBatch": {
+    "name": "qBittorrent 智能拆包下载",
+    "description": "按标签接管种子，根据容量上限和磁盘可用空间分批下载，通过 MoviePilot 自动整理",
+    "labels": "下载管理,qBittorrent,磁盘空间",
+    "version": "0.5.0",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Qbittorrent_A.png",
+    "author": "leyung",
+    "level": 2,
+    "system_version": ">=3.3.0,<4",
+    "release": false,
+    "history": {
+      "v0.5.0": "低空间暂停后优先整理已完成文件，按可用空间缩批续传，显示预计空间缺口并按下载速度提前暂停。",
+      "v0.4.1": "明确下载盘可用空间下限，在详情中显示实测空间和暂停阈值。",
+      "v0.4.0": "通过标签接管种子，按容量上限和下载盘实际可用空间选择批次，整理后自动等待空间释放。",
+      "v0.3.0": "选择 MoviePilot 已配置的整理目录，支持同文件系统整理。",
+      "v0.2.0": "下载完成后自动调用 MoviePilot 整理，核对入库后回收源文件。",
+      "v0.1.0": "支持单种子逐文件下载、手动整理确认、源文件回收及进度恢复。"
+    }
   }
 }

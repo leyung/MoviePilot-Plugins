@@ -33,5 +33,19 @@
       "v0.2.0": "下载完成后自动调用 MoviePilot 整理，核对入库后回收源文件。",
       "v0.1.0": "支持单种子逐文件下载、手动整理确认、源文件回收及进度恢复。"
     }
+  },
+  "RssSubscribeRules": {
+    "name": "自定义 RSS 订阅增强",
+    "description": "为每个 RSS 设置独立规则，添加订阅或查重后直接下载",
+    "labels": "RSS,订阅,下载管理",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/rss.png",
+    "author": "leyung",
+    "level": 2,
+    "system_version": ">=3.3.0,<4",
+    "release": false,
+    "history": {
+      "v1.0.0": "支持每个 RSS 地址独立过滤，按媒体库、待整理下载任务和本轮提交去重。"
+    }
   }
 }

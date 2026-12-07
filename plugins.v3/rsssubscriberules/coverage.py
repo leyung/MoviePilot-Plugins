@@ -8,6 +8,9 @@ from app.schemas.types import MediaType
 from app.sdk.config import settings
 from app.sdk.media import MediaInfo, MetaInfo
 from app.sdk.queries import MAX_QUERY_PAGE_SIZE, list_download_history
+from app.sdk.services import MediaServerHelper
+
+from .downloader import SnapshotUnavailable, read_tasks
 
 
 @dataclass
@@ -16,6 +19,7 @@ class Coverage:
     seasons: set[int] = field(default_factory=set)
     episodes: dict[int, set[int]] = field(default_factory=dict)
     titles: set[str] = field(default_factory=set)
+    unknown: bool = False
 
     def add(self, season: int, episodes: set[int]) -> None:
         if episodes:
@@ -26,6 +30,32 @@ class Coverage:
 
 def media_key(media: MediaInfo) -> tuple:
     return media.type, media.media_source, str(media.media_id), media.episode_group or ""
+
+
+def quality(title: str | None) -> str | None:
+    marks = set()
+    for mark in re.findall(r"(?<![a-z0-9])(?:2160p|4k|uhd|1080p|1080i|720p|480p)(?![a-z0-9])",
+                           (title or "").casefold()):
+        marks.add("4k" if mark in {"2160p", "4k", "uhd"} else mark)
+    return next(iter(marks)) if len(marks) == 1 else None
+
+
+def compatible_quality(wanted: str | None, existing: str | None) -> bool:
+    return not wanted or not existing or wanted == existing
+
+
+def _version_quality(version) -> str | None:
+    marks = set()
+    for stream in version.streams:
+        if stream.type != "video":
+            continue
+        if (stream.width or 0) >= 3500 or (stream.height or 0) >= 2100:
+            marks.add("4k")
+        elif (stream.width or 0) >= 1850 or (stream.height or 0) >= 1050:
+            marks.add("1080p")
+        elif (stream.width or 0) >= 1250 or (stream.height or 0) >= 700:
+            marks.add("720p")
+    return next(iter(marks)) if len(marks) == 1 else quality(version.name) if not marks else None
 
 
 def season_episodes(meta, media: MediaInfo) -> dict[int, set[int]]:
@@ -54,23 +84,46 @@ def _normalized_name(value: str | None) -> str:
 
 
 class DownloadCoverage:
-    def __init__(self, chain, recognize_media, downloader: str | None):
+    def __init__(self, chain, recognize_media, downloader: str | None, by_quality: bool = False):
         self.chain = chain
         self.recognize_media = recognize_media
         self.downloader = downloader
+        self.by_quality = by_quality
+        self._snapshot_error = None
         self.submitted: dict[tuple, Coverage] = {}
         self._tasks = None
         self._history: dict[tuple, tuple[Coverage, set[tuple]]] = {}
         self._parsed_tasks = None
         self._recognized = {}
         self._task_episodes = {}
+        self._server_versions = {}
+
+    def _movie_on_other_tier(self, library, tier: str) -> bool:
+        key = library.server, str(library.itemid)
+        if not library.itemid:
+            return False
+        if key not in self._server_versions:
+            versions = []
+            try:
+                service = MediaServerHelper().get_service(library.server)
+                item = service.instance.get_item_detail(key[1]) if service else None
+                versions = [_version_quality(version) for version in item.media_sources] if item else []
+            except Exception:
+                pass
+            self._server_versions[key] = versions
+        versions = self._server_versions[key]
+        return bool(versions) and not any(compatible_quality(tier, version) for version in versions)
 
     def _load_tasks(self) -> None:
         if self._tasks is not None:
             return
-        tasks = self.chain.list_torrents(downloader=self.downloader, include_all_tags=True)
-        if tasks is None:
-            raise RuntimeError("无法查询下载器中的任务")
+        if self._snapshot_error:
+            raise SnapshotUnavailable(self._snapshot_error)
+        try:
+            tasks = read_tasks(self.downloader)
+        except SnapshotUnavailable as error:
+            self._snapshot_error = str(error)
+            raise
         self._tasks = {
             _task_key(task.downloader, task.hash): task
             for task in tasks
@@ -78,8 +131,8 @@ class DownloadCoverage:
             and "已整理" not in {tag.strip() for tag in (task.tags or "").split(",")}
         }
 
-    def _download_history(self, media: MediaInfo) -> tuple[Coverage, set[tuple]]:
-        identity = media_key(media)
+    def _download_history(self, media: MediaInfo, tier: str | None) -> tuple[Coverage, set[tuple]]:
+        identity = (*media_key(media), tier)
         if identity in self._history:
             return self._history[identity]
         pending = Coverage()
@@ -103,6 +156,10 @@ class DownloadCoverage:
                     matched.add(key)
                     if (record.episode_group or "") != (media.episode_group or ""):
                         continue
+                    task = self._tasks[key]
+                    known_tier = quality(record.torrent_name) or quality(task.title)
+                    if not compatible_quality(tier, known_tier):
+                        continue
                     if media.type == MediaType.MOVIE:
                         pending.movie = True
                         continue
@@ -110,9 +167,16 @@ class DownloadCoverage:
                         pending.titles.add(record.torrent_name.casefold())
                     seasons = _ranges(record.seasons, "S")
                     episodes = _ranges(record.episodes, "E")
-                    if not record.episodes or len(seasons) == 1 and episodes:
-                        for season in seasons:
-                            pending.add(season, episodes)
+                    if len(seasons) == 1 and episodes:
+                        pending.add(next(iter(seasons)), episodes)
+                        continue
+                    if task.title:
+                        for season, selected in self._manual_episodes(task, MetaInfo(title=task.title)).items():
+                            pending.add(season, selected)
+                    if any(not pending.episodes.get(season) for season in seasons):
+                        pending.seasons.update(season for season in seasons if not pending.episodes.get(season))
+                    if not seasons and not pending.episodes:
+                        pending.unknown = True
                 if not results.has_next:
                     break
                 page += 1
@@ -160,56 +224,107 @@ class DownloadCoverage:
             self._task_episodes[key] = coverage
         return self._task_episodes[key]
 
-    def missing(self, title: str, meta, media: MediaInfo, library) -> tuple[bool, set[int] | None]:
-        """返回是否提交，以及单季资源需要补齐的集数。"""
+    def _library(self, media, library, tier) -> Coverage:
+        saved = Coverage(movie=bool(library) and media.type == MediaType.MOVIE)
+        if not library:
+            return saved
+        saved.episodes = {season: set(episodes or []) for season, episodes in (library.seasons or {}).items()}
+        if not tier:
+            return saved
+        if library.server:
+            if saved.movie and self._movie_on_other_tier(library, tier):
+                saved.movie = False
+            return saved
+
+        # 宿主的入库结果不带分辨率。只有文件名明确显示另一档时才放行。
+        files = self.chain.media_files(mediainfo=media) or []
+        if not files:
+            return saved
+        if saved.movie:
+            saved.movie = any(compatible_quality(tier, quality(file.name)) for file in files)
+            return saved
+        observed = Coverage()
+        other = Coverage()
+        for file in files:
+            if not file.name:
+                continue
+            meta = MetaInfo(title=file.name)
+            if not meta.episode_list:
+                continue
+            group = observed if compatible_quality(tier, quality(file.name)) else other
+            group.add(meta.begin_season if meta.begin_season is not None else 1, set(meta.episode_list))
+        for season, episodes in saved.episodes.items():
+            episodes.difference_update(other.episodes.get(season, set()) - observed.episodes.get(season, set()))
+        return saved
+
+    def missing(self, title: str, meta, media: MediaInfo, library) -> tuple[str, set[int] | None]:
+        """返回查重结论与可选的单季缺集。"""
+        tier = quality(title) if self.by_quality else None
+        saved = self._library(media, library, tier)
+        if saved.movie:
+            return "duplicate", None
         self._load_tasks()
-        pending, matched = self._download_history(media)
-        submitted = self.submitted.get(media_key(media), Coverage())
-        if media.type == MediaType.MOVIE and (library or pending.movie or submitted.movie):
-            return False, None
+        pending, matched = self._download_history(media, tier)
+        submitted = [
+            coverage for key, coverage in self.submitted.items()
+            if key[:-1] == media_key(media) and compatible_quality(tier, key[-1])
+        ]
+        if media.type == MediaType.MOVIE and (pending.movie or any(item.movie for item in submitted)):
+            return "duplicate", None
 
         manual = Coverage()
         for task, task_meta in self._manual_matches(meta, media, matched):
+            if not compatible_quality(tier, quality(task.title)):
+                continue
             if media.type == MediaType.MOVIE:
-                return False, None
-            for season, episodes in self._manual_episodes(task, task_meta).items():
-                manual.add(season, episodes)
+                return "duplicate", None
+            episodes = self._manual_episodes(task, task_meta)
+            for season, numbers in episodes.items():
+                manual.add(season, numbers)
+            if not episodes:
+                if task_meta.begin_season is not None or task_meta.episode_list:
+                    manual.seasons.update(task_meta.season_list)
+                else:
+                    manual.unknown = True
 
+        sources = [saved, pending, manual, *submitted]
         requested = season_episodes(meta, media)
+        if any(title.casefold() in source.titles for source in sources) and not requested:
+            return "duplicate", None
         missing = {}
         overlaps = False
-        saved = (library.seasons or {}) if library else {}
+        uncertain = False
         for season, episodes in requested.items():
-            if season in pending.seasons or season in submitted.seasons:
-                overlaps = True
-                continue
-            covered = (set(saved.get(season) or ()) | pending.episodes.get(season, set())
-                       | submitted.episodes.get(season, set()) | manual.episodes.get(season, set()))
+            covered = set().union(*(source.episodes.get(season, set()) for source in sources))
             remaining = episodes - covered
             if not episodes or remaining:
                 missing[season] = remaining
+                uncertain |= any(source.unknown or season in source.seasons for source in sources)
             overlaps |= bool(episodes & covered) if episodes else bool(covered)
-
         if requested and not missing:
-            return False, None
+            return "duplicate", None
+        if uncertain or (not requested and any(source.unknown or source.episodes or source.seasons for source in sources)):
+            return "unknown", None
         if not overlaps:
-            already_seen = title.casefold() in (pending.titles | submitted.titles)
-            return not already_seen, None
+            return "submit", None
         if len(requested) == 1:
             episodes = next(iter(missing.values()))
             if episodes:
-                return True, episodes
-        # 宿主选集只接收集号集合，跨季或集数未知时无法安全指定需要的文件。
-        return False, None
+                return "submit", episodes
+        return "unknown", None
 
     def remember(self, title: str, meta, media: MediaInfo, selected: set[int] | None) -> None:
-        coverage = self.submitted.setdefault(media_key(media), Coverage())
+        tier = quality(title) if self.by_quality else None
+        coverage = self.submitted.setdefault((*media_key(media), tier), Coverage())
         coverage.titles.add(title.casefold())
         if media.type == MediaType.MOVIE:
             coverage.movie = True
         elif media.type == MediaType.TV:
             seasons = season_episodes(meta, media)
-            for season, episodes in seasons.items():
-                actual = selected if selected is not None and len(seasons) == 1 else episodes
-                if actual or meta.begin_season is not None:
-                    coverage.add(season, actual)
+            for season in seasons:
+                actual = selected if selected is not None and len(seasons) == 1 else set()
+                if not actual and len(seasons) == 1:
+                    actual = set(meta.episode_list)
+                coverage.add(season, actual)
+            if not seasons:
+                coverage.unknown = True

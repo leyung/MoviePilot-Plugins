@@ -43,14 +43,17 @@ def plugin(monkeypatch):
     media = MediaInfo(type=MediaType.TV, title="Example Show", year="2026",
                       media_source=MediaSource.TMDB, media_id="123", seasons={1: [1, 2, 3]})
     instance.chain.recognize_media.return_value = media
-    monkeypatch.setattr(instance, "get_data", Mock(return_value=[]))
-    monkeypatch.setattr(instance, "save_data", Mock())
+    storage = {}
+    monkeypatch.setattr(instance, "get_data", Mock(side_effect=storage.get))
+    monkeypatch.setattr(instance, "save_data", Mock(side_effect=lambda key, value: storage.update({key: value})))
+    monkeypatch.setattr(instance, "update_config", Mock())
     mock_config = Mock()
     mock_config.get.return_value = None
     monkeypatch.setattr("app.application.recognition.get_configured_system_config", lambda: mock_config)
     clear_rust_parse_options_cache()
     download = Mock()
-    download.list_torrents.return_value = []
+    download.read_tasks = Mock(return_value=[])
+    monkeypatch.setattr(coverage, "read_tasks", download.read_tasks)
     download.download_single.return_value = "accepted"
     download.torrent_files.return_value = []
     monkeypatch.setattr(rss, "DownloadChain", lambda: download)
@@ -65,10 +68,12 @@ def plugin(monkeypatch):
     monkeypatch.setattr(coverage, "list_download_history", query)
 
     def initialize(**config):
-        instance.init_plugin({"enabled": True, "action": "download", "feeds": FEED_A, **config})
-        instance.get_service()[0]["func"]()
+        instance.init_plugin({"enabled": True, "action": "download", "feeds": FEED_A,
+                              "cron": "* * * * *", **config})
+        assert instance.get_service()
+        instance._refresh(force=True)
 
-    yield SimpleNamespace(run=initialize, instance=instance, media=media, feed=feed,
+    yield SimpleNamespace(run=initialize, instance=instance, media=media, feed=feed, storage=storage,
                           download=download, query=query, subscribe=subscribe)
     clear_rust_parse_options_cache()
 
@@ -100,7 +105,7 @@ def test_invalid_rule_skips_only_its_feed(plugin):
 
 def test_legacy_rules_are_copied_to_each_address():
     migrated = rss.migrate_feeds({"address": f"{FEED_A}\n{FEED_B}", "include": "a|b", "exclude": "c", "size_range": "2"})
-    feeds, errors = rss.parse_feeds(migrated)
+    feeds, errors = rss.compile_feeds(rss.legacy_sources(migrated), [])
     assert not errors
     assert [feed.url for feed in feeds] == [FEED_A, FEED_B]
     assert all(feed.matches("B", "", 2 * 1024**3) and not feed.matches("bc", "", 2 * 1024**3) for feed in feeds)
@@ -108,16 +113,16 @@ def test_legacy_rules_are_copied_to_each_address():
 
 @pytest.mark.parametrize("state", ("downloading", "paused", "completed"))
 def test_pending_task_covers_episode(plugin, state):
-    plugin.download.list_torrents.return_value = [task(state=state)]
+    plugin.download.read_tasks.return_value = [task(state=state)]
     plugin.query.return_value = QueryPage(items=[record()])
     plugin.run(downloader="qb")
-    plugin.download.list_torrents.assert_called_once_with(downloader="qb", include_all_tags=True)
+    plugin.download.read_tasks.assert_called_once_with("qb")
     plugin.download.download_single.assert_not_called()
 
 
 @pytest.mark.parametrize("tasks", ([], [task(tags="MOVIEPILOT, 已整理")], [task(downloader="other")]))
 def test_stale_organized_and_other_downloader_tasks_allow_retry(plugin, tasks):
-    plugin.download.list_torrents.return_value = tasks
+    plugin.download.read_tasks.return_value = tasks
     plugin.query.return_value = QueryPage(items=[record()])
     plugin.run(downloader="qb")
     assert plugin.download.download_single.call_args.kwargs["downloader"] == "qb"
@@ -125,7 +130,7 @@ def test_stale_organized_and_other_downloader_tasks_allow_retry(plugin, tasks):
 
 def test_library_and_pending_task_leave_only_missing_episode(plugin):
     plugin.instance.chain.media_exists.return_value = ExistMediaInfo(seasons={1: [1]})
-    plugin.download.list_torrents.return_value = [task()]
+    plugin.download.read_tasks.return_value = [task()]
     plugin.query.return_value = QueryPage(items=[record(episodes="E03")])
     plugin.feed.parse.return_value = [entry("E01-E03 1080p-CHS")]
     plugin.run()
@@ -133,7 +138,7 @@ def test_library_and_pending_task_leave_only_missing_episode(plugin):
 
 
 def test_manual_task_without_history_blocks_matching_episode(plugin):
-    plugin.download.list_torrents.return_value = [task(title=entry("E01 2160p-RAW")["title"])]
+    plugin.download.read_tasks.return_value = [task(title=entry("E01 2160p-RAW")["title"])]
     plugin.run()
     plugin.download.download_single.assert_not_called()
 
@@ -142,13 +147,13 @@ def test_manual_task_from_another_media_does_not_block(plugin):
     different = copy(plugin.media)
     different.media_id = "999"
     plugin.instance.chain.recognize_media.side_effect = [plugin.media, different]
-    plugin.download.list_torrents.return_value = [task(title=entry("E01 2160p-RAW")["title"])]
+    plugin.download.read_tasks.return_value = [task(title=entry("E01 2160p-RAW")["title"])]
     plugin.run()
     plugin.download.download_single.assert_called_once()
 
 
 def test_manual_pack_counts_only_selected_files(plugin):
-    plugin.download.list_torrents.return_value = [task(title="Example Show 2026 S01 2160p-RAW")]
+    plugin.download.read_tasks.return_value = [task(title="Example Show 2026 S01 2160p-RAW")]
     plugin.download.torrent_files.return_value = [
         DownloaderFile(name="Example Show.S01E01.mkv", priority=1),
         DownloaderFile(name="Example Show.S01E02.mkv", priority=0),
@@ -159,7 +164,7 @@ def test_manual_pack_counts_only_selected_files(plugin):
 
 
 def test_history_uses_later_pages_and_keeps_gaps(plugin):
-    plugin.download.list_torrents.return_value = [task()]
+    plugin.download.read_tasks.return_value = [task()]
     plugin.query.side_effect = [
         QueryPage(items=[record(download_hash="deleted")], total=2, page=1, count=1),
         QueryPage(items=[record(episodes="E01、E03")], total=2, page=2, count=1),
@@ -180,7 +185,7 @@ def test_movie_in_media_library_is_skipped(plugin):
 
 def test_movie_is_deduplicated_against_pending_history(plugin):
     plugin.media.type = MediaType.MOVIE
-    plugin.download.list_torrents.return_value = [task()]
+    plugin.download.read_tasks.return_value = [task()]
     plugin.query.return_value = QueryPage(items=[record(type=MediaType.MOVIE.value, seasons=None, episodes=None)])
     plugin.run()
     plugin.download.download_single.assert_not_called()
@@ -199,7 +204,7 @@ def test_subscribe_uses_per_feed_rules_and_original_chain(plugin):
     plugin.feed.parse.side_effect = [[entry()], [entry("E02 2160p-CHS")]]
     plugin.run(action="subscribe", feeds=f"{FEED_A}\nexclude=CHS\n{FEED_B}\ninclude=2160p")
     plugin.subscribe.add.assert_called_once()
-    plugin.download.list_torrents.assert_not_called()
+    plugin.download.read_tasks.assert_not_called()
     plugin.download.download_single.assert_not_called()
 
 
@@ -215,3 +220,131 @@ def test_run_once_refreshes_even_when_periodic_service_is_disabled(plugin, monke
     run_once()
     assert update.call_args.args[0]["onlyonce"] is False
     plugin.download.download_single.assert_called_once()
+
+
+def test_old_text_rules_become_editable_sources(plugin):
+    plugin.instance.init_plugin({"feeds": f"{FEED_A}\nexclude=RAW\nsize=0-20\n\n{FEED_B}"})
+    configs = plugin.instance.update_config.call_args.args[0]
+    assert [source["url"] for source in configs["rss_sources"]] == [FEED_A, FEED_B]
+    assert configs["rss_sources"][0]["exclude"] == "RAW"
+    assert configs["rss_sources"][0]["interval"] == ""
+    assert configs["rss_sources"][0]["initial"] == "all"
+    assert not configs["by_quality"]
+
+
+def test_preview_uses_same_rules_as_refresh(plugin):
+    template = {"id": "hd", "name": "高清", "include": "1080p", "exclude": "RAW",
+                "exclude_title_only": True, "size": "0-4"}
+    sample = rss.PreviewSample(title=entry()["title"], description="还有 RAW 版", size_gib="2", **template)
+    assert plugin.instance.preview(sample)["matched"]
+    assert not plugin.instance.preview(sample.model_copy(update={"size_gib": "0"}))["matched"]
+    plugin.feed.parse.return_value = [entry() | {"description": "还有 RAW 版"}, entry() | {"size": 0}]
+    plugin.run(rss_sources=[{"id": "a", "url": FEED_A, "template": "hd"}], rule_templates=[template])
+    plugin.download.download_single.assert_called_once()
+
+
+def test_preview_limits_slow_regex(plugin):
+    sample = rss.PreviewSample(title="a" * 1500 + "!", include=r"\A(a|aa)+\Z")
+    assert plugin.instance.preview(sample)["message"] == "正则匹配超时"
+
+
+def test_downloader_query_failure_is_deferred(plugin):
+    plugin.download.read_tasks.side_effect = coverage.SnapshotUnavailable("下载器离线")
+    plugin.run(feeds=f"{FEED_A}\n{FEED_B}")
+    plugin.download.download_single.assert_not_called()
+    plugin.download.read_tasks.assert_called_once()
+    states = plugin.storage["rss_schedule"]["feeds"].values()
+    assert all("下载器离线" in state["status"] and state["retry"] > state["last"] for state in states)
+
+
+def test_unknown_pack_coverage_defers_instead_of_claiming_duplicate(plugin, monkeypatch):
+    plugin.download.read_tasks.return_value = [task(title="Example Show 2026 S01 1080p")]
+    plugin.query.return_value = QueryPage(items=[record(episodes=None)])
+    info, warning = Mock(), Mock()
+    monkeypatch.setattr(rss.logger, "info", info)
+    monkeypatch.setattr(rss.logger, "warning", warning)
+    plugin.run()
+    plugin.download.download_single.assert_not_called()
+    assert any("无法确认季集覆盖" in call.args[0] for call in warning.call_args_list)
+    assert not any("已入库或已提交" in call.args[0] for call in info.call_args_list)
+
+
+@pytest.mark.parametrize("by_quality,expected", [(False, 1), (True, 2)])
+def test_optional_quality_separates_same_episode_across_feeds(plugin, by_quality, expected):
+    plugin.feed.parse.side_effect = [[entry()], [entry("E01 2160p-CHS"), entry("E01 UHD -Other")]]
+    plugin.run(feeds=f"{FEED_A}\n{FEED_B}", by_quality=by_quality)
+    assert plugin.download.download_single.call_count == expected
+
+
+def test_quality_uses_pending_and_library_episode_evidence(plugin):
+    from app.schemas.file import FileItem
+
+    plugin.download.read_tasks.return_value = [task()]
+    plugin.query.return_value = QueryPage(items=[record(episodes="E03", torrent_name="Show S01E03 1080p")])
+    plugin.instance.chain.media_exists.return_value = ExistMediaInfo(seasons={1: [1, 2]})
+    plugin.download.media_files.return_value = [
+        FileItem(name="Example Show S01E01 2160p.mkv"),
+        FileItem(name="Example Show S01E02 1080p.mkv"),
+    ]
+    plugin.feed.parse.return_value = [entry("E01-E03 2160p")]
+    plugin.run(by_quality=True)
+    assert plugin.download.download_single.call_args.kwargs["episodes"] == {2, 3}
+
+
+def test_remote_movie_versions_use_video_resolution(plugin, monkeypatch):
+    from app.schemas.mediaserver import MediaServerItemDetail, MediaServerMediaSource, MediaServerMediaStream
+
+    plugin.media.type = MediaType.MOVIE
+    plugin.instance.chain.media_exists.return_value = ExistMediaInfo(server="emby", itemid="123")
+    clip = MediaServerMediaStream(type="video", width=1920)
+    detail = MediaServerItemDetail(item_id="123", title="Example Movie",
+                                  media_sources=[MediaServerMediaSource(id="hd", streams=[clip])])
+    helper = Mock()
+    helper.get_service.return_value.instance.get_item_detail.return_value = detail
+    monkeypatch.setattr(coverage, "MediaServerHelper", lambda: helper)
+    plugin.feed.parse.return_value = [entry("2160p", "Example Movie 2026")]
+    plugin.run(by_quality=True)
+    plugin.download.download_single.assert_called_once()
+
+
+def test_interval_staggers_host_and_keeps_first_read_baseline_after_reload(plugin, monkeypatch):
+    now = [1800000000.0]
+    monkeypatch.setattr(rss, "time", lambda: now[0])
+    config = {"enabled": True, "action": "download", "rss_sources": [
+        {"id": "a", "url": FEED_A, "initial": "new_only", "interval": "2"},
+        {"id": "b", "url": FEED_B, "interval": "5"},
+    ]}
+    plugin.feed.parse.side_effect = [[entry()], [], [entry(), entry("E02 1080p")]]
+    plugin.instance.init_plugin(config)
+    plugin.instance.get_service()[0]["func"]()
+    assert [call.args[0] for call in plugin.feed.parse.call_args_list] == [FEED_A]
+    plugin.download.download_single.assert_not_called()
+    now[0] += 60
+    plugin.instance.get_service()[0]["func"]()
+    assert [call.args[0] for call in plugin.feed.parse.call_args_list] == [FEED_A, FEED_B]
+    plugin.instance.init_plugin(config)
+    now[0] += 60
+    plugin.instance.get_service()[0]["func"]()
+    assert plugin.download.download_single.call_args.kwargs["context"].meta_info.episode_list == [2]
+
+
+def test_rss_failure_uses_backoff_without_blocking_other_host(plugin, monkeypatch):
+    now = [1800000000.0]
+    monkeypatch.setattr(rss, "time", lambda: now[0])
+    plugin.feed.parse.side_effect = [False, [], False, False]
+    plugin.instance.init_plugin({"enabled": True, "action": "download", "rss_sources": [
+        {"id": "a", "url": FEED_A, "interval": "1"},
+        {"id": "b", "url": "https://other.example/rss", "interval": "10"},
+    ]})
+    check = plugin.instance.get_service()[0]["func"]
+    check()
+    assert plugin.feed.parse.call_count == 2
+    now[0] += 60
+    check()
+    assert plugin.feed.parse.call_count == 3
+    now[0] += 60
+    check()
+    assert plugin.feed.parse.call_count == 3
+    now[0] += 60
+    check()
+    assert plugin.feed.parse.call_count == 4

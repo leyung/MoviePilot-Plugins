@@ -27,6 +27,7 @@ class Downloader:
         self.actions = []
         self.other_torrents = []
         self.requested_tag = None
+        self.delete_accepted = True
 
     def app_preferences(self):
         return {}
@@ -36,7 +37,15 @@ class Downloader:
 
     def get_torrents(self, tags):
         self.requested_tag = tags
-        return [self.torrent, *self.other_torrents], False
+        return ([self.torrent] if self.torrent else []) + self.other_torrents, False
+
+    def delete_torrents(self, delete_file, ids):
+        assert ids == HASH
+        assert self.torrent["state"] in batch_module.QUIET
+        self.actions.append(("delete", delete_file))
+        if self.delete_accepted:
+            self.torrent = None
+        return self.delete_accepted
 
     def get_files(self, torrent_hash):
         assert torrent_hash == HASH
@@ -227,9 +236,14 @@ def test_download_pauses_below_configured_disk_floor_and_resumes_when_batch_fits
 
 def test_oversized_file_displays_name_and_batch_limit(monkeypatch, tmp_path):
     instance, qb, _ = setup_plugin(monkeypatch, tmp_path, limit=10)
+    instance._config["completion_action"] = "delete_with_files"
+    prior = batch_module.BatchState(
+        root=qb.torrent["save_path"], added_on=qb.torrent["added_on"], done={"0": qb.files[0]["name"]},
+    )
+    instance.save_data(f"batch:test:{HASH}", asdict(prior))
     message = instance._step()
     assert "Season/small.mkv 大小为 12 B，超过每批上限 10 B" in message
-    assert "resume" not in qb.actions
+    assert qb.actions == [("files", [0, 2], 0)]
 
 
 def save_in_progress_batch(instance, qb, files):
@@ -338,6 +352,10 @@ def test_directory_selector_uses_moviepilot_configuration(monkeypatch, tmp_path)
     assert widgets["reserve_gib"]["props"]["label"] == "下载盘可用空间下限（GiB）"
     assert defaults["reserve_gib"] == 1
     assert defaults["tag"] == TAG
+    assert defaults["completion_action"] == "keep"
+    assert [item["value"] for item in widgets["completion_action"]["props"]["items"]] == [
+        "keep", "delete_torrent", "delete_with_files",
+    ]
     assert instance._selected_directory() is directory
     instance._config["directory"] = None
     assert instance._selected_directory() is None
@@ -428,6 +446,37 @@ def test_batch_waits_for_disk_space_after_hardlink_organization(monkeypatch, tmp
     (tmp_path / "library" / "medium.mkv").unlink()
     free.free = 84
     assert "下一批 1 个文件" in instance._step()
+
+
+@pytest.mark.parametrize("action, delete_files", [("keep", None), ("delete_torrent", False), ("delete_with_files", True)])
+def test_completion_action_uses_recorded_organization(monkeypatch, tmp_path, action, delete_files):
+    instance, qb, _ = setup_plugin(monkeypatch, tmp_path)
+    instance._config["completion_action"] = action
+    state = batch_module.BatchState(
+        root=qb.torrent["save_path"], added_on=qb.torrent["added_on"],
+        done={"0": qb.files[0]["name"], "1": qb.files[1]["name"]},
+    )
+    instance.save_data(f"batch:test:{HASH}", asdict(state))
+    if delete_files is None:
+        assert "拆包下载完成" in instance._step()
+        assert qb.actions == [("files", [0, 2], 0)]
+        assert qb.torrent is not None
+        return
+
+    qb.delete_accepted = False
+    assert "将在下次检查时重试" in instance._step()
+    qb.delete_accepted = True
+    assert "已向 qBittorrent 请求删除种子" in instance._step()
+    assert "等待带有" in instance._step()
+    assert qb.actions == [("delete", delete_files), ("delete", delete_files)]
+
+
+def test_torrent_without_managed_videos_is_never_automatically_deleted(monkeypatch, tmp_path):
+    instance, qb, _ = setup_plugin(monkeypatch, tmp_path)
+    instance._config["completion_action"] = "delete_with_files"
+    qb.files = [qb.files[2]]
+    assert "未找到可整理的视频文件" in instance._step()
+    assert qb.actions == [("files", [2], 0)]
 
 
 def test_legacy_active_file_is_loaded_as_batch():

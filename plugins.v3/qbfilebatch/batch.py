@@ -104,7 +104,8 @@ def format_space(size: int) -> str:
 
 
 class Batch:
-    def __init__(self, qb, torrent_hash, root, reserve, limit, extensions, save, previous_history, destination, organize):
+    def __init__(self, qb, torrent_hash, root, reserve, limit, extensions, save, previous_history, destination, organize,
+                 *, completion_action):
         self.qb = qb
         self.hash = torrent_hash
         self.root = root
@@ -115,6 +116,7 @@ class Batch:
         self.previous_history = previous_history
         self.destination = destination
         self.organize = organize
+        self.completion_action = completion_action
 
     def step(self, state: BatchState, status: str, files: list[TorrentFile], piece_size: int,
              download_speed: int = 0) -> str:
@@ -240,6 +242,12 @@ class Batch:
                 message = f"还剩 {len(pending)} 个视频。{self.wait_for_space(free, costs)}"
         elif state.done:
             message = f"已整理 {len(state.done)} 个文件，拆包下载完成。"
+            if self.completion_action in ("delete_torrent", "delete_with_files"):
+                delete_files = self.completion_action == "delete_with_files"
+                action = "删除种子和文件" if delete_files else "删除种子"
+                if not self.qb.delete_torrents(ids=self.hash, delete_file=delete_files):
+                    raise BatchError(f"{message}qBittorrent 未确认{action}请求，将在下次检查时重试。")
+                return f"{message}已向 qBittorrent 请求{action}。"
         else:
             message = "未找到可整理的视频文件。"
         self.set_priorities(files, set())

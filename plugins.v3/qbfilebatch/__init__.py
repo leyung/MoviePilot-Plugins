@@ -25,6 +25,7 @@ _DESCRIPTION = "按标签接管种子，根据容量上限和磁盘可用空间�
 _DEFAULTS = {
     "enabled": False, "downloader": "", "tag": "智能拆包下载",
     "download_path": "", "directory": "", "batch_gib": 50, "reserve_gib": 1,
+    "completion_action": "keep",
 }
 _HISTORY_PAGE = {"count": 1}
 
@@ -33,7 +34,7 @@ class QbFileBatch(_PluginBase):
     plugin_name = "qBittorrent 智能拆包下载"
     plugin_desc = _DESCRIPTION
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Qbittorrent_A.png"
-    plugin_version = "0.5.1"
+    plugin_version = "0.6.0"
     plugin_author = "leyung"
     author_url = "https://github.com/leyung"
     project_url = "https://github.com/leyung/MoviePilot-Plugins"
@@ -118,6 +119,15 @@ class QbFileBatch(_PluginBase):
             }),
             ("VTextField", "batch_gib", "每批文件总大小上限（GiB）", {
                 "type": "number", "min": 0, "step": "any",
+            }),
+            ("VSelect", "completion_action", "拆包完成后", {
+                "items": [
+                    {"title": "不执行额外操作", "value": "keep"},
+                    {"title": "仅删除种子", "value": "delete_torrent"},
+                    {"title": "删除种子和文件", "value": "delete_with_files"},
+                ],
+                "hint": "所有视频整理完成后执行。此设置也适用于已完成且仍带有管理标签的种子。",
+                "persistent-hint": True,
             }),
         ]
         return [
@@ -267,6 +277,7 @@ class QbFileBatch(_PluginBase):
             self._previous_history,
             lambda source, before: self._destination(source, before, directory),
             lambda source, identity: self._organize(source, identity, directory),
+            completion_action=self._config["completion_action"],
         )
         result = batch.step(
             state, status, [TorrentFile.from_qb(item) for item in files], piece_size, torrent.get("dlspeed") or 0,

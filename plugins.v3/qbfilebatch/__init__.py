@@ -30,11 +30,23 @@ _DEFAULTS = {
 _HISTORY_PAGE = {"count": 1}
 
 
+class _BatchTransferChain(TransferChain):
+    CONFIG_WATCH = set()
+
+    def _TransferChain__init(self) -> bool:
+        # 拆包整理同步执行，复用宿主的整理流程而无需启动额外的 worker。
+        return False
+
+    def _can_cleanup_transfer(self, task) -> bool:
+        # 保护同一下载目录中仍在下载的其他种子文件。
+        return False
+
+
 class QbFileBatch(_PluginBase):
     plugin_name = "qBittorrent 智能拆包下载"
     plugin_desc = _DESCRIPTION
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Qbittorrent_A.png"
-    plugin_version = "0.6.0"
+    plugin_version = "0.7.0"
     plugin_author = "leyung"
     author_url = "https://github.com/leyung"
     project_url = "https://github.com/leyung/MoviePilot-Plugins"
@@ -74,6 +86,8 @@ class QbFileBatch(_PluginBase):
     def stop_service(self):
         with self._run_lock:
             self._enabled = False
+            if (chain := _BatchTransferChain.get_existing_instance()) is not None:
+                _BatchTransferChain.release_existing_instance(chain)
 
     @staticmethod
     def get_command():
@@ -126,14 +140,14 @@ class QbFileBatch(_PluginBase):
                     {"title": "仅删除种子", "value": "delete_torrent"},
                     {"title": "删除种子和文件", "value": "delete_with_files"},
                 ],
-                "hint": "所有视频整理完成后执行。此设置也适用于已完成且仍带有管理标签的种子。",
+                "hint": "所有视频完成整理且下载源文件已移除后执行。",
                 "persistent-hint": True,
             }),
         ]
         return [
             {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "text": (
                 "为需要拆包的种子添加所设标签。插件按容量与下载盘可用空间选择每批文件，"
-                "并调用 MoviePilot 自动整理。"
+                "并调用 MoviePilot 自动整理，等待下载源文件移除后检查换批所需空间。"
             )}},
             {"component": "VForm", "content": [{
                 "component": "VRow", "content": [
@@ -215,7 +229,11 @@ class QbFileBatch(_PluginBase):
                 message, state = self._step_torrent(name, service, directory, torrent, state, reserve, limit)
             except BatchError as error:
                 message = str(error)
-            results.append(f"{torrent['name']} · 已整理 {len(state.done) if state else 0} 个文件\n{message}")
+            completed = len(state.done) if state else 0
+            progress = f"{completed}/{len(state.queue)}" if state and state.queue is not None else str(completed)
+            waiting_cleanup = len(state.awaiting_cleanup) if state else 0
+            cleanup = f" · 待源文件移除 {waiting_cleanup} 个" if waiting_cleanup else ""
+            results.append(f"{torrent['name']} · 已处理 {progress} 个视频{cleanup}\n{message}")
             if state and state.current:
                 waiting = len(tasks) - 1
                 if waiting:
@@ -275,8 +293,7 @@ class QbFileBatch(_PluginBase):
             qb, torrent_hash, path, reserve, limit, extensions,
             lambda data: self.save_data(key, asdict(data)),
             self._previous_history,
-            lambda source, before: self._destination(source, before, directory),
-            lambda source, identity: self._organize(source, identity, directory),
+            lambda source, info: self._organize(source, info, directory),
             completion_action=self._config["completion_action"],
         )
         result = batch.step(
@@ -301,14 +318,7 @@ class QbFileBatch(_PluginBase):
         ]
         if len(directories) != 1:
             raise BatchError("请在插件设置中选择一项有效的 MoviePilot 整理目录。")
-        directory = directories[0]
-        if not directory.transfer_type:
-            raise BatchError("所选目录尚未在 MoviePilot 配置整理方式。")
-        if directory.transfer_type == "softlink":
-            raise BatchError("所选目录使用软链接，删除源文件会使入库文件失效。请选择其他整理目录。")
-        if StorageHelper().get_storage_type(directory.library_storage or "local") != "local":
-            raise BatchError("所选目录的媒体库需通过 MoviePilot 本地存储访问，以便校验文件内容。")
-        return directory
+        return directories[0]
 
     @staticmethod
     def _mapped_path(remote, mappings):
@@ -336,46 +346,14 @@ class QbFileBatch(_PluginBase):
         history = cls._latest_success(source)
         return [history.id, history.date] if history else []
 
-    @classmethod
-    def _destination(cls, source, previous_history, directory):
-        history = cls._latest_success(source)
-        # 整理历史被替换时，SQLite 可能重用被删记录的 ID。
-        if history is None or [history.id, history.date] == previous_history:
-            return None
-        original = history.src_fileitem or {}
-        target = history.dest_fileitem or {}
-        if original.get("path") != source.as_posix() or original.get("type") != "file":
-            raise BatchError("整理记录需要对应当前下载的单个文件。")
-        storage = StorageHelper()
-        if any(storage.get_storage_type(item.get("storage") or "local") != "local" for item in (original, target)):
-            raise BatchError("请将源文件和媒体库挂载至 MoviePilot，以便核对整理结果。")
-        target_path = Path(target.get("path") or "")
-        if (target.get("type") != "file" or not target_path.is_absolute()
-                or ".." in target_path.parts or target_path == source):
-            raise BatchError("整理记录未提供有效的目标文件，已保留下载源文件。")
-        target_storage = storage.get_storage_id(target.get("storage") or "local")
-        directories = [directory] if directory is not None else DirectoryHelper.get_dirs()
-        if not any(
-            entry.library_path and target_path.is_relative_to(entry.library_path)
-            and target_storage == storage.get_storage_id(entry.library_storage or "local")
-            for entry in directories
-        ):
-            raise BatchError("整理目标不在对应的 MoviePilot 媒体库中，已保留下载源文件。")
-        if history.mode == "softlink" or target_path.is_symlink():
-            raise BatchError("MoviePilot 使用软链接整理，删除源文件会使入库文件失效。")
-        return target_path
-
     @staticmethod
-    def _organize(source: Path, identity: list[int], directory: TransferDirectoryConf | None):
-        _, _, size, mtime_ns, ctime_ns = identity
+    def _organize(source: Path, info, directory: TransferDirectoryConf | None):
         fileitem = FileItem(
             storage="local", path=source.as_posix(), type="file",
             name=source.name, basename=source.stem, extension=source.suffix[1:],
-            size=size, modify_time=mtime_ns / 1_000_000_000,
-            modify_time_ns=mtime_ns, change_time_ns=ctime_ns,
+            size=info.st_size, modify_time=info.st_mtime,
+            modify_time_ns=info.st_mtime_ns, change_time_ns=info.st_ctime_ns,
         )
-        # 交给宿主识别和命名。种子仍由插件管理，源文件由插件校验入库后回收。
-        destination = {"target_directory": directory} if directory is not None else {"target_storage": "local"}
-        return TransferChain().do_transfer(
-            fileitem=fileitem, background=False, sync_extra_files=False, **destination,
+        return _BatchTransferChain().do_transfer(
+            fileitem=fileitem, target_directory=directory, background=False, sync_extra_files=False,
         )

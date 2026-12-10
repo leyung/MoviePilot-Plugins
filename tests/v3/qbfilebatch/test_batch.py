@@ -53,7 +53,9 @@ class Downloader:
 
     def set_files(self, torrent_hash, file_ids, priority):
         assert torrent_hash == HASH
-        assert self.torrent["state"] in batch_module.QUIET
+        if self.torrent["state"] not in batch_module.QUIET:
+            assert priority == 0
+            assert all(item["progress"] == 1 for item in self.files if item["index"] in file_ids)
         self.actions.append(("files", file_ids, priority))
         for item in self.files:
             if item["index"] in file_ids:
@@ -110,19 +112,21 @@ def setup_plugin(monkeypatch, tmp_path, transfer_type="copy", limit=40):
 
 
 @pytest.mark.parametrize("auto_directory", [False, True])
-def test_download_triggers_transfer_and_waits_for_verified_result(monkeypatch, tmp_path, auto_directory):
+@pytest.mark.parametrize("transfer_type", ["move", "softlink", "copy"])
+def test_download_triggers_single_file_transfer_and_waits_for_source_removal(
+    monkeypatch, tmp_path, auto_directory, transfer_type,
+):
     import app.plugins.qbfilebatch as plugin_module
 
-    instance, qb, directory = setup_plugin(monkeypatch, tmp_path)
+    instance, qb, directory = setup_plugin(monkeypatch, tmp_path, transfer_type=transfer_type)
     if auto_directory:
         instance.init_plugin({key: value for key, value in instance._config.items() if key != "directory"})
     source = tmp_path / "downloads" / qb.files[1]["name"]
-    target = tmp_path / "library" / "organized.mkv"
     source.parent.mkdir()
     history = SimpleNamespace(
-        id=7, date="2026-12-04 12:00:00", mode="copy",
+        id=7, date="2026-12-04 12:00:00", mode=transfer_type,
         src_fileitem={"path": str(source), "type": "file", "storage": "local"},
-        dest_fileitem={"path": str(target), "type": "file", "storage": "local"},
+        dest_fileitem={"path": "/remote/organized.mkv", "type": "file", "storage": "cloud"},
     )
     monkeypatch.setattr(plugin_module, "list_transfer_history", lambda *_: SimpleNamespace(items=[history]))
     clock = SimpleNamespace(now=100)
@@ -133,16 +137,19 @@ def test_download_triggers_transfer_and_waits_for_verified_result(monkeypatch, t
         fileitem = kwargs.pop("fileitem")
         assert fileitem.path == str(source)
         assert fileitem.type == "file" and fileitem.size == 12 and fileitem.modify_time_ns
-        destination = {"target_storage": "local"} if auto_directory else {"target_directory": directory}
-        assert kwargs == {"background": False, "sync_extra_files": False, **destination}
+        assert kwargs == {
+            "background": False, "sync_extra_files": False,
+            "target_directory": None if auto_directory else directory,
+        }
         calls.append(fileitem.path)
         if len(calls) == 1:
             return False, "暂时无法识别"
-        target.write_bytes(b"wrong file!!")
+        if transfer_type == "move":
+            source.rename(tmp_path / "library" / source.name)
         history.date = "2026-12-04 12:01:00"
         return True, ""
 
-    monkeypatch.setattr(plugin_module, "TransferChain", lambda: SimpleNamespace(do_transfer=organize))
+    monkeypatch.setattr(plugin_module, "_BatchTransferChain", lambda: SimpleNamespace(do_transfer=organize))
 
     assert "下一批 1 个文件" in instance._step()
     instance._step()
@@ -160,29 +167,35 @@ def test_download_triggers_transfer_and_waits_for_verified_result(monkeypatch, t
 
     source.write_bytes(b"first file!!")
     qb.files[1]["progress"] = 1
-    instance._step()
-    assert qb.actions[-1] == "pause"
+    assert "取消选择 1 个已完成的视频" in instance._step()
+    assert qb.actions[-1] == ("files", [1], 0)
+    assert source.exists() and not calls
     assert "暂时无法识别" in instance._step()
     assert "暂时无法识别" in instance._step()
     assert source.is_file()
     assert calls == [str(source)]
-    assert qb.actions[-1] == "pause"
+    assert qb.actions[-1] == ("files", [1], 0)
 
     clock.now += 61
     instance.run_batch()
-    assert "内容与下载文件不一致" in instance.get_page()[0]["props"]["text"]
-    assert source.is_file()
     assert calls == [str(source), str(source)]
-
-    target.write_bytes(source.read_bytes())
-    instance.run_batch()
-    assert not source.exists()
-    assert target.read_bytes() == b"first file!!"
-    assert "已整理 1 个文件" in instance.get_page()[0]["props"]["text"]
+    status = instance.get_page()[0]["props"]["text"]
+    assert "已确认整理完成" in status
+    assert "等待带标签的种子停稳" in instance._step()
+    if transfer_type == "move":
+        assert not source.exists()
+        assert "已处理 1/2 个视频" in status
+    else:
+        assert source.read_bytes() == b"first file!!"
+        assert "已处理 0/2 个视频 · 待源文件移除 1 个" in status
+        instance.init_plugin(instance._config)
+        assert "等待本批 1 个视频的下载源文件移除" in instance._step()
+        assert calls == [str(source), str(source)]
+        source.unlink()
     assert "下一批 1 个文件" in instance._step()
     instance._step()
     instance._step()
-    assert qb.actions[-2:] == [("files", [0], 1), ("files", [1], 0)]
+    assert qb.actions[-2:] == [("files", [0], 1), "recheck"]
 
 
 def test_insufficient_space_preserves_files_and_waits(monkeypatch, tmp_path):
@@ -321,22 +334,15 @@ def test_low_space_pause_organizes_finished_files_without_touching_partial_files
         plugin_module, "list_transfer_history",
         lambda filters, _: SimpleNamespace(items=history.get(filters["src"], [])),
     )
-    monkeypatch.setattr(plugin_module, "TransferChain", lambda: SimpleNamespace(do_transfer=organize))
+    monkeypatch.setattr(plugin_module, "_BatchTransferChain", lambda: SimpleNamespace(do_transfer=organize))
     assert "低于下限" in instance._step()
     assert finished.exists() and not target.exists()
     assert qb.actions == ["pause"]
-    assert "清理下载源文件：first.mkv" in instance._step()
-    assert target.read_bytes() == b"x" * 4096
-    assert not finished.exists()
+    assert "取消选择 1 个已完成的视频" in instance._step()
+    assert "已确认整理完成：first.mkv" in instance._step()
+    assert finished.read_bytes() == target.read_bytes() == b"x" * 4096
     assert partial.read_bytes() == b"y" * 4096
     assert "还差约" in instance._step()
-
-
-def test_softlink_prevents_batch_start(monkeypatch, tmp_path):
-    instance, qb, _ = setup_plugin(monkeypatch, tmp_path, transfer_type="softlink")
-    instance.run_batch()
-    assert "删除源文件会使入库文件失效" in instance.get_page()[0]["props"]["text"]
-    assert not qb.actions
 
 
 def test_directory_selector_uses_moviepilot_configuration(monkeypatch, tmp_path):
@@ -359,32 +365,6 @@ def test_directory_selector_uses_moviepilot_configuration(monkeypatch, tmp_path)
     assert instance._selected_directory() is directory
     instance._config["directory"] = None
     assert instance._selected_directory() is None
-
-
-@pytest.mark.parametrize("unsafe_target", ["outside_library", "softlink"])
-def test_automatic_directory_rejects_unsafe_organization_results(monkeypatch, tmp_path, unsafe_target):
-    import app.plugins.qbfilebatch as plugin_module
-
-    instance, _, _ = setup_plugin(monkeypatch, tmp_path)
-    source = tmp_path / "downloads" / "downloaded.mkv"
-    source.write_bytes(b"video")
-    if unsafe_target == "softlink":
-        target = tmp_path / "library" / "organized.mkv"
-        target.symlink_to(source)
-        error = "软链接"
-    else:
-        target = tmp_path / "organized.mkv"
-        target.write_bytes(b"video")
-        error = "不在对应的 MoviePilot 媒体库"
-    history = SimpleNamespace(
-        id=1, date="2026-12-04 12:00:00", mode="softlink" if unsafe_target == "softlink" else "copy",
-        src_fileitem={"path": str(source), "type": "file", "storage": "local"},
-        dest_fileitem={"path": str(target), "type": "file", "storage": "local"},
-    )
-    monkeypatch.setattr(plugin_module, "list_transfer_history", lambda *_: SimpleNamespace(items=[history]))
-    with pytest.raises(batch_module.BatchError, match=error):
-        instance._destination(source, [], None)
-    assert source.read_bytes() == b"video"
 
 
 def test_batch_waits_for_disk_space_after_hardlink_organization(monkeypatch, tmp_path):
@@ -414,32 +394,51 @@ def test_batch_waits_for_disk_space_after_hardlink_organization(monkeypatch, tmp
         )]
         return True, ""
 
-    monkeypatch.setattr(plugin_module, "TransferChain", lambda: SimpleNamespace(do_transfer=organize))
+    monkeypatch.setattr(plugin_module, "_BatchTransferChain", lambda: SimpleNamespace(do_transfer=organize))
     assert "下一批 2 个文件" in instance._step()
     assert qb.requested_tag == "排队拆包"
+    saved = instance.get_data(f"batch:test:{HASH}")
+    assert [item["index"] for item in saved["queue"]] == [0, 1, 3]
     instance._step()
     instance._step()
     instance._step()
     assert qb.actions == [("files", [1, 3], 1), ("files", [0, 2], 0), "recheck"]
     qb.torrent["state"] = "pausedDL"
     instance._step()
-    for index in (1, 3):
-        item = qb.files[index]
-        source = tmp_path / "downloads" / item["name"]
-        source.parent.mkdir(exist_ok=True)
-        source.write_bytes(b"x" * item["size"])
-        item["progress"] = 1
-        if index == 1:
-            assert "已完成 1 个" in instance._step()
-            assert source.exists() and not history
+    season = tmp_path / "downloads" / "Season"
+    season.mkdir()
+    first = season / "small.mkv"
+    first.write_bytes(b"x" * qb.files[1]["size"])
+    qb.files[1]["progress"] = 1
+    qb.files[3]["progress"] = .5
+    assert "取消选择 1 个已完成的视频" in instance._step()
+    assert qb.actions[-1] == ("files", [1], 0)
+    assert qb.torrent["state"] == "downloading"
+    assert first.exists() and not history
 
-    instance._step()
-    assert qb.actions[-1] == "pause"
+    # 重载后仍从持久化队列中整理首个完成的文件。
+    instance.init_plugin(instance._config)
+    assert "已确认整理完成：Season/small.mkv" in instance._step()
+    assert first.exists()
+    assert (tmp_path / "library" / first.name).exists()
+    assert str(season / "medium.mkv") not in history
+    assert "正在下载本批 1 个文件" in instance._step()
+    assert qb.torrent["state"] == "downloading"
+    assert qb.files[3]["priority"] == 1
+    assert qb.actions == [("files", [1, 3], 1), ("files", [0, 2], 0), "recheck", "resume", ("files", [1], 0)]
+
+    second = season / "medium.mkv"
+    second.write_bytes(b"y" * qb.files[3]["size"])
+    qb.files[3]["progress"] = 1
+    assert "取消选择 1 个已完成的视频" in instance._step()
+    assert "已确认整理完成：Season/medium.mkv" in instance._step()
+    assert second.exists()
+    assert (tmp_path / "library" / second.name).exists()
     free.free = 60
-    for name in ("small.mkv", "medium.mkv"):
-        assert f"清理下载源文件：Season/{name}" in instance._step()
-        assert not (tmp_path / "downloads" / "Season" / name).exists()
-        assert (tmp_path / "library" / name).exists()
+    assert "等待带标签的种子停稳" in instance._step()
+    assert "等待本批 2 个视频的下载源文件移除" in instance._step()
+    first.unlink()
+    second.unlink()
     assert "等待释放足够空间" in instance._step()
     assert "等待释放足够空间" in instance._step()
     assert qb.actions.count("resume") == 1
@@ -454,9 +453,16 @@ def test_completion_action_uses_recorded_organization(monkeypatch, tmp_path, act
     instance._config["completion_action"] = action
     state = batch_module.BatchState(
         root=qb.torrent["save_path"], added_on=qb.torrent["added_on"],
-        done={"0": qb.files[0]["name"], "1": qb.files[1]["name"]},
+        done={"0": qb.files[0]["name"]},
+        awaiting_cleanup=[batch_module.QueuedFile(1, qb.files[1]["name"], qb.files[1]["size"])],
     )
+    source = Path(state.root) / qb.files[1]["name"]
+    source.parent.mkdir()
+    source.write_bytes(b"x" * qb.files[1]["size"])
     instance.save_data(f"batch:test:{HASH}", asdict(state))
+    assert "等待本批 1 个视频的下载源文件移除" in instance._step()
+    assert source.exists() and not qb.actions
+    source.unlink()
     if delete_files is None:
         assert "拆包下载完成" in instance._step()
         assert qb.actions == [("files", [0, 2], 0)]
@@ -482,12 +488,16 @@ def test_torrent_without_managed_videos_is_never_automatically_deleted(monkeypat
 def test_legacy_active_file_is_loaded_as_batch():
     state = batch_module.BatchState.from_saved({
         "root": "/downloads", "added_on": 12,
-        "current": {"index": 1, "name": "small.mkv", "size": 12, "previous_history": [], "phase": "organizing"},
+        "current": {
+            "index": 1, "name": "small.mkv", "size": 12, "previous_history": [], "phase": "organizing",
+            "digest": "legacy-digest", "identity": [1, 2, 12, 0, 0],
+        },
         "done": {"0": "prior.mkv"},
     })
     assert state.phase == "organizing"
     assert [item.name for item in state.current] == ["small.mkv"]
     assert state.done == {"0": "prior.mkv"}
+    assert state.queue is None
 
 
 def test_mapping_prefers_most_specific_directory():

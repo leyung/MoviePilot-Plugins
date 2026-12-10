@@ -1,7 +1,7 @@
 """按文件总大小与下载盘可用空间编排种子批次。"""
 
 from dataclasses import dataclass, field
-from hashlib import file_digest
+from os import stat_result
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from shutil import disk_usage
 from stat import S_ISREG
@@ -20,10 +20,14 @@ class BatchError(Exception):
 
 
 @dataclass
-class TorrentFile:
+class QueuedFile:
     index: int
     name: str
     size: int
+
+
+@dataclass
+class TorrentFile(QueuedFile):
     priority: int
     progress: float
 
@@ -33,13 +37,8 @@ class TorrentFile:
 
 
 @dataclass
-class CurrentFile:
-    index: int
-    name: str
-    size: int
+class CurrentFile(QueuedFile):
     previous_history: list[int | str | None]
-    digest: str = ""
-    identity: list[int] = field(default_factory=list)
     organize_retry_at: float = 0
     organize_status: str = ""
 
@@ -52,6 +51,8 @@ class BatchState:
     done: dict[str, str] = field(default_factory=dict)
     phase: str = "selecting"
     organize_indexes: list[int] | None = None
+    queue: list[QueuedFile] | None = None
+    awaiting_cleanup: list[QueuedFile] = field(default_factory=list)
 
     @classmethod
     def from_saved(cls, saved):
@@ -62,7 +63,19 @@ class BatchState:
             legacy_file = dict(current)
             data["phase"] = legacy_file.pop("phase", "selecting")
             current = [legacy_file]
-        return cls(current=[CurrentFile(**item) for item in current or []], **data)
+        active_files = []
+        for item in current or []:
+            item = dict(item)
+            item.pop("digest", None)
+            item.pop("identity", None)
+            active_files.append(CurrentFile(**item))
+        queue = data.pop("queue", None)
+        return cls(
+            current=active_files,
+            queue=[QueuedFile(**item) for item in queue] if queue is not None else None,
+            awaiting_cleanup=[QueuedFile(**item) for item in data.pop("awaiting_cleanup", [])],
+            **data,
+        )
 
 
 def source_path(root: Path, name: str) -> Path:
@@ -76,24 +89,16 @@ def source_path(root: Path, name: str) -> Path:
     return path
 
 
-def file_identity(path: Path) -> list[int]:
+def source_stat(path: Path) -> stat_result | None:
     if path.resolve() != path:
         raise BatchError(f"文件路径含符号链接：{path}")
     try:
         info = path.lstat()
     except FileNotFoundError:
-        return []
+        return None
     if not S_ISREG(info.st_mode):
         raise BatchError(f"路径需要是普通文件：{path}")
-    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
-
-
-def digest_file(path: Path, expected: list[int]) -> str:
-    with path.open("rb") as stream:
-        digest = file_digest(stream, "sha256").hexdigest()
-    if file_identity(path) != expected:
-        raise BatchError(f"核对时文件发生变化：{path}")
-    return digest
+    return info
 
 
 def format_space(size: int) -> str:
@@ -104,7 +109,7 @@ def format_space(size: int) -> str:
 
 
 class Batch:
-    def __init__(self, qb, torrent_hash, root, reserve, limit, extensions, save, previous_history, destination, organize,
+    def __init__(self, qb, torrent_hash, root, reserve, limit, extensions, save, previous_history, organize,
                  *, completion_action):
         self.qb = qb
         self.hash = torrent_hash
@@ -114,7 +119,6 @@ class Batch:
         self.extensions = extensions
         self.save = save
         self.previous_history = previous_history
-        self.destination = destination
         self.organize = organize
         self.completion_action = completion_action
 
@@ -124,15 +128,25 @@ class Batch:
             return "等待 qBittorrent 完成校验或磁盘操作。"
         if status in UNAVAILABLE:
             raise BatchError(f"qBittorrent 状态为 {status}，请在下载器中检查任务。")
+        by_index = {item.index: item for item in files}
+        for item in [*(state.queue or []), *state.current, *state.awaiting_cleanup]:
+            observed = by_index.get(item.index)
+            if observed is None or (observed.name, observed.size) != (item.name, item.size):
+                raise BatchError(f"队列文件的索引、路径或大小已变化：{item.name}")
+        if state.queue is None:
+            current_indexes = {item.index for item in state.current}
+            state.queue = [
+                QueuedFile(item.index, item.name, item.size) for item in sorted(files, key=lambda item: item.index)
+                if item.index in current_indexes or state.done.get(str(item.index)) == item.name
+                or (item.size > 0 and Path(item.name).suffix.casefold() in self.extensions)
+            ]
+            self.save(state)
+        if state.awaiting_cleanup:
+            self.observe_cleanup(state)
         if not state.current:
             return self.select_next(state, status, files, piece_size)
 
         selected = {item.index for item in state.current}
-        by_index = {item.index: item for item in files}
-        for item in state.current:
-            observed = by_index.get(item.index)
-            if observed is None or (observed.name, observed.size) != (item.name, item.size):
-                raise BatchError(f"本批文件的索引、路径或大小已变化：{item.name}")
         items = [by_index[item.index] for item in state.current]
         wanted = {entry.index for entry in files if entry.priority > 0}
 
@@ -152,33 +166,33 @@ class Batch:
             self.save(state)
             return f"已请求校验本批 {len(items)} 个文件及其分片。"
 
-        if wanted != selected:
+        organizing = state.organize_indexes is not None or state.phase == "organizing"
+        retiring = {item.index for item in self.pending_organize(state)} if organizing else set()
+        if not (selected - retiring <= wanted <= selected):
             if status not in QUIET:
                 return self.pause("文件选择发生变化，已请求暂停。")
-            raise BatchError("文件选择发生变化，请在 qBittorrent 恢复本批文件的选择。")
-        if state.phase == "organizing":
-            if status not in QUIET:
-                return self.pause("等待种子暂停后整理本批文件。")
-            return self.organize_next(state)
-
-        if status == "missingFiles":
+            raise BatchError("文件选择发生变化，请在 qBittorrent 恢复本批未整理文件的选择。")
+        if state.phase == "organizing" and status not in QUIET:
+            return self.pause("等待旧批次暂停后恢复整理。")
+        if status == "missingFiles" and not organizing:
             raise BatchError("qBittorrent 报告本批文件丢失，请检查路径并重新校验。")
+        free = disk_usage(self.root).free
+        if status not in QUIET and self.reserve and free < self.reserve + max(0, download_speed) * POLL_SECONDS:
+            downloading = [item for item in items if item.index not in retiring]
+            paused = self.check_space_during_download(state, downloading, piece_size, free, download_speed)
+            if paused is not None:
+                return paused
+        if organizing:
+            return self.organize_next(state, wanted)
         completed = [item for item in items if item.progress == 1]
-        if len(completed) == len(items):
-            if status not in PAUSED:
-                return self.pause(f"本批 {len(items)} 个文件已下载完成，等待种子暂停。")
-            return self.begin_organizing(state, completed)
+        if completed:
+            return self.begin_organizing(state, completed, wanted)
 
         if state.phase in {"checked", "space_paused"} or (state.phase == "starting" and status in PAUSED):
             if status not in PAUSED:
                 return self.pause("等待校验或磁盘保护暂停完成。")
-            if state.phase == "space_paused" and completed:
-                return self.begin_organizing(state, completed)
-            free = disk_usage(self.root).free
             costs = self.space_costs(items, piece_size)
             if free < self.reserve + sum(cost for _, cost in costs):
-                if completed:
-                    return self.begin_organizing(state, completed)
                 return self.shrink_or_wait(state, costs, free)
             if not self.qb.start_torrents(ids=self.hash):
                 raise BatchError("qBittorrent 未确认恢复下载请求。")
@@ -188,16 +202,11 @@ class Batch:
 
         if status in PAUSED:
             return "本批下载已暂停，可在 qBittorrent 恢复。"
-        free = disk_usage(self.root).free
-        if self.reserve and free < self.reserve + max(0, download_speed) * POLL_SECONDS:
-            paused = self.check_space_during_download(state, items, piece_size, free, download_speed)
-            if paused is not None:
-                return paused
         if state.phase == "starting":
             state.phase = "downloading"
             self.save(state)
         progress = sum(item.progress * item.size for item in items) / sum(item.size for item in items)
-        return f"正在下载本批 {len(items)} 个文件（{progress:.1%}，已完成 {len(completed)} 个）。"
+        return f"正在下载本批 {len(items)} 个文件（{progress:.1%}）。"
 
     def check_space_during_download(self, state, items, piece_size, free, download_speed):
         if free < self.reserve:
@@ -216,10 +225,13 @@ class Batch:
     def select_next(self, state, status, files, piece_size):
         if status not in QUIET:
             return self.pause("等待种子暂停后选择下一批文件。")
+        if state.awaiting_cleanup:
+            free = disk_usage(self.root).free
+            return (f"等待本批 {len(state.awaiting_cleanup)} 个视频的下载源文件移除。"
+                    f"{self.disk_space_status(free)}。")
         pending = [
-            item for item in files
-            if item.size > 0 and Path(item.name).suffix.casefold() in self.extensions
-            and state.done.get(str(item.index)) != item.name
+            item for item in state.queue
+            if state.done.get(str(item.index)) != item.name
         ]
         if pending:
             smallest = min(pending, key=lambda item: (item.size, item.index))
@@ -240,8 +252,8 @@ class Batch:
                            f"超过每批上限 {format_space(self.limit)}。")
             else:
                 message = f"还剩 {len(pending)} 个视频。{self.wait_for_space(free, costs)}"
-        elif state.done:
-            message = f"已整理 {len(state.done)} 个文件，拆包下载完成。"
+        elif state.queue:
+            message = f"已整理 {len(state.queue)} 个文件，拆包下载完成。"
             if self.completion_action in ("delete_torrent", "delete_with_files"):
                 delete_files = self.completion_action == "delete_with_files"
                 action = "删除种子和文件" if delete_files else "删除种子"
@@ -278,17 +290,16 @@ class Batch:
         self.save(state)
         return f"{self.disk_space_status(free)}。本批由 {previous_count} 个文件缩至 {len(chosen)} 个，将重新校验分片。"
 
-    def begin_organizing(self, state, completed):
+    def begin_organizing(self, state, completed, wanted):
         # qBittorrent 可能先报告下载完成，再去掉未完成文件的后缀。
         for item in completed:
             path = source_path(self.root, item.name)
-            identity = file_identity(path)
-            if not identity or identity[2] != item.size:
+            info = source_stat(path)
+            if info is None or info.st_size != item.size:
                 return f"等待 qBittorrent 将完整文件写入 {path}。"
-        state.phase = "organizing"
         state.organize_indexes = [item.index for item in completed]
         self.save(state)
-        return self.organize_next(state)
+        return self.organize_next(state, wanted)
 
     @staticmethod
     def pending_organize(state):
@@ -299,64 +310,73 @@ class Batch:
             and state.done.get(str(item.index)) != item.name
         ]
 
-    def organize_next(self, state):
-        current = self.pending_organize(state)[0]
+    def organize_next(self, state, wanted):
+        pending = self.pending_organize(state)
+        selected = [item.index for item in pending if item.index in wanted]
+        if selected:
+            # 先取消完成文件的选择，确认后再交给 MoviePilot 整理。
+            if not self.qb.set_files(torrent_hash=self.hash, file_ids=selected, priority=0):
+                raise BatchError("qBittorrent 未确认取消已完成文件的选择。")
+            return f"已请求取消选择 {len(selected)} 个已完成的视频，等待 qBittorrent 确认后整理。"
+        current = pending[0]
         source = source_path(self.root, current.name)
-        if not current.digest:
-            identity = file_identity(source)
-            if not identity or identity[2] != current.size:
-                raise BatchError(f"待整理源文件已丢失或大小不符：{source}")
-            current.digest = digest_file(source, identity)
-            current.identity = identity
-            self.save(state)
         return self.finish(state, current, source)
 
     def finish(self, state, current, source):
-        target = self.destination(source, current.previous_history)
-        if target is None:
-            if file_identity(source) != current.identity:
-                raise BatchError(f"下载源文件发生变化或已丢失，等待核对整理结果：{source}")
+        info = source_stat(source)
+        if not self.has_new_success(source, current):
+            if info is None or info.st_size != current.size:
+                raise BatchError(f"待整理源文件已丢失或大小不符：{source}")
             now = time()
             if now < current.organize_retry_at:
                 return current.organize_status
             current.organize_retry_at = now + 60
             current.organize_status = f"等待 MoviePilot 确认整理结果：{source.name}"
             self.save(state)
-            success, message = self.organize(source, current.identity)
-            target = self.destination(source, current.previous_history)
-            if target is None:
+            success, message = self.organize(source, info)
+            info = source_stat(source)
+            if not (success and info is None) and not self.has_new_success(source, current):
                 if not success or message:
-                    current.organize_status = f"自动整理尚未完成，已保留源文件 {source.name}。{message or ''}"
+                    current.organize_status = f"自动整理尚未完成：{source.name}。{message or ''}"
                     self.save(state)
                 return current.organize_status
 
-        target_info = file_identity(target)
-        if not target_info or target_info[2] != current.size:
-            raise BatchError(f"整理目标不存在或大小不符：{target}")
-        source_info = file_identity(source)
-        # 硬链接会改变 inode 的 ctime。仍需校验目标字节和删除前的文件身份。
-        linked = source_info[:2] == target_info[:2] and source_info[:4] == current.identity[:4]
-        if source_info and source_info != current.identity and not linked:
-            raise BatchError(f"下载源文件在等待整理时发生变化，已保留：{source}")
-        if digest_file(target, target_info) != current.digest:
-            raise BatchError(f"整理后的内容与下载文件不一致，已暂停：{target}")
-        if source_info:
-            if file_identity(source) != source_info or file_identity(target) != target_info:
-                raise BatchError("整理目标或下载源文件发生变化，暂缓删除。")
-            source.unlink()
-        state.done[str(current.index)] = current.name
+        if info is not None:
+            state.awaiting_cleanup.append(QueuedFile(current.index, current.name, current.size))
+            message = f"已确认整理完成：{current.name}。等待下载源文件移除。"
+        else:
+            state.done[str(current.index)] = current.name
+            message = f"已确认整理完成：{current.name}。下载源文件已移除。"
+        state.current.remove(current)
         if not self.pending_organize(state):
-            state.current = []
-            state.phase = "selecting"
             state.organize_indexes = None
+            if state.phase == "organizing":
+                # 旧版整理中途保存的批次可能仍包含已清理的文件。
+                state.current = [item for item in state.current if state.done.get(str(item.index)) != item.name]
+                state.phase = "selecting"
         self.save(state)
-        return f"已确认整理完成并清理下载源文件：{current.name}。"
+        return message
+
+    def has_new_success(self, source, current):
+        latest = self.previous_history(source)
+        return bool(latest and latest != current.previous_history)
+
+    def observe_cleanup(self, state):
+        remaining = []
+        for item in state.awaiting_cleanup:
+            if source_stat(source_path(self.root, item.name)) is not None:
+                remaining.append(item)
+            else:
+                state.done[str(item.index)] = item.name
+        if len(remaining) != len(state.awaiting_cleanup):
+            state.awaiting_cleanup = remaining
+            self.save(state)
 
     def required_space(self, item, piece_size, path):
         allocated = 0
         for candidate in (path, path.with_name(path.name + ".!qB")):
-            if file_identity(candidate):
-                info = candidate.stat()
+            info = source_stat(candidate)
+            if info is not None:
                 if info.st_dev != self.root.stat().st_dev:
                     raise BatchError(f"下载文件与专用下载目录在不同文件系统：{candidate}")
                 allocated = max(allocated, getattr(info, "st_blocks", 0) * 512)

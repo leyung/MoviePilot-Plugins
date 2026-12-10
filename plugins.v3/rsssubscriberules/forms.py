@@ -13,10 +13,17 @@ def _expr(code):
     return "{{ " + code + " }}"
 
 
-def _row(*fields):
-    return {"component": "VRow", "content": [
-        {"component": "VCol", "props": {"cols": 12, "sm": 6}, "content": [field]} for field in fields
-    ]}
+def _stack(contents, **props):
+    return {"component": "div", "props": {"class": "d-flex flex-column ga-3", **props}, "content": contents}
+
+
+def _grid(*fields, minimum=240):
+    return {"component": "div", "props": {"style": {
+        "display": "grid",
+        "gridTemplateColumns": f"repeat(auto-fit, minmax(min(100%, {minimum}px), 1fr))",
+        "gap": "12px 16px",
+        "alignItems": "center",
+    }}, "content": list(fields)}
 
 
 def _options(*pairs):
@@ -24,12 +31,12 @@ def _options(*pairs):
 
 
 def _field(component, model, label, **props):
-    return _node(component, model=model, label=label, **props)
+    return _node(component, model=model, label=label, density="compact", hideDetails="auto", **props)
 
 
 def _nested(array, index, key, component, label, **props):
     path = f"model.{array}[model.{index}]"
-    return _node(component, label=label, **{
+    return _node(component, label=label, density="compact", hideDetails="auto", **{
         "modelValue": _expr(f"{path}?.{key}"),
         "onUpdate:modelValue": f"value => {{ if ({path}) {path}.{key} = value; }}",
     }, **props)
@@ -37,71 +44,93 @@ def _nested(array, index, key, component, label, **props):
 
 def _button(label, code, **props):
     return {"component": "VBtn", "text": label, "props": {
-        "type": "button", "variant": "tonal", "onClick": "() => { " + code + " }", **props,
+        "type": "button", "size": "small", "variant": "tonal", "onClick": "() => { " + code + " }", **props,
     }}
 
 
-def _card(title, contents, **props):
-    return {"component": "VCard", "props": {"title": title, "variant": "outlined", "class": "mb-4", **props},
-            "content": [{"component": "VCardText", "content": contents}]}
+def _card(title, contents):
+    return {"component": "VCard", "props": {"variant": "flat", "border": True}, "content": [
+        {"component": "VCardTitle", "props": {"tag": "h2", "class": "text-subtitle-1 font-weight-medium"}, "text": title},
+        {"component": "VCardText", "props": {"class": "pt-2"}, "content": [_stack(contents)]},
+    ]}
+
+
+def _panel(title, contents):
+    return {"component": "VExpansionPanel", "props": {"elevation": 0, "class": "border rounded-lg"}, "content": [
+        {"component": "VExpansionPanelTitle", "props": {"class": "text-subtitle-1"}, "text": title},
+        {"component": "VExpansionPanelText", "content": [_stack(contents)]},
+    ]}
 
 
 def _rule_editor(array, index):
     def field(key, component, label, **props):
         return _nested(array, index, key, component, label, **props)
     return [
-        _row(field("include", "VTextField", "包含正则"), field("exclude", "VTextField", "排除正则")),
-        _row(field("size", "VTextField", "种子大小（GiB）", placeholder="如 3 或 3-20"),
-             field("exclude_title_only", "VSwitch", "排除规则仅匹配标题")),
+        _grid(field("include", "VTextField", "包含正则"), field("exclude", "VTextField", "排除正则")),
+        _grid(field("size", "VTextField", "种子大小（GiB）", placeholder="如 3 或 3-20"),
+              field("exclude_title_only", "VSwitch", "排除规则仅匹配标题")),
     ]
 
 
-def _selector(array, index, title, defaults, placeholder):
+def _selector(array, index, title, defaults, item_name, empty_text):
     path = f"model.{array}"
     selected = f"model.{index}"
     new_row = json.dumps(defaults, ensure_ascii=False)
-    return [
-        _field("VSelect", index, title, items=_expr(
-            f"{path}.map((item, i) => ({{title: item.name || '{placeholder} ' + (i + 1), value: i}}))"
-        )),
-        _row(_button("新增", f"const id = Date.now() + '-' + Math.random().toString(36).slice(2); "
-                     f"{path}.push({{...{new_row}, id}}); "
-                     f"{selected} = {path}.length - 1;"),
-             _button("删除当前项", f"if ({path}[{selected}]) {{ {path}.splice({selected}, 1); "
-                     f"{selected} = Math.max(0, Math.min({selected}, {path}.length - 1)); }}",
-                     disabled=_expr(f"!{path}[{selected}]"))),
-    ]
+    action_name = f" {item_name}" if item_name.isascii() else item_name
+    select = {
+        "component": "div",
+        "props": {"style": {"flex": "1 1 240px", "minWidth": 0}, "show": _expr(f"{path}.length > 0")},
+        "content": [
+            _field("VSelect", index, title, items=_expr(
+                f"{path}.map((item, i) => ({{title: item.name || '{item_name} ' + (i + 1), value: i}}))"
+            )),
+        ],
+    }
+    empty = {"component": "div", "props": {
+        "class": "text-body-2 text-medium-emphasis",
+        "style": {"flex": "1 1 240px", "minWidth": 0},
+        "show": _expr(f"{path}.length === 0"),
+    }, "text": empty_text}
+    actions = {"component": "div", "props": {"class": "d-flex align-center flex-wrap ga-2"}, "content": [
+        _button(f"新增{action_name}", f"const id = Date.now() + '-' + Math.random().toString(36).slice(2); "
+                f"{path}.push({{...{new_row}, id}}); {selected} = {path}.length - 1;", color="primary"),
+        _button(f"删除{action_name}", f"if ({path}[{selected}]) {{ {path}.splice({selected}, 1); "
+                f"{selected} = {path}.length ? Math.min({selected}, {path}.length - 1) : null; }}",
+                color="error", variant="text", show=_expr(f"Boolean({path}[{selected}])")),
+    ]}
+    return [{"component": "div", "props": {"class": "d-flex align-center flex-wrap ga-3"},
+             "content": [select, empty, actions]}]
 
 
 def form(downloads, plugin_id):
     source = "model.rss_sources[model.ui_source]"
     template = "model.rule_templates[model.ui_template]"
-    source_items = _selector("rss_sources", "ui_source", "选择 RSS", FEED_DEFAULTS, "RSS")
-    source_items.append({"component": "div", "props": {"show": _expr(f"Boolean({source})")}, "content": [
-        _row(_nested("rss_sources", "ui_source", "name", "VTextField", "RSS 名称"),
-             _nested("rss_sources", "ui_source", "enabled", "VSwitch", "启用此 RSS")),
+    source_items = _selector("rss_sources", "ui_source", "选择 RSS", FEED_DEFAULTS, "RSS", "还没有 RSS 地址")
+    source_items.append(_stack([
+        _grid(_nested("rss_sources", "ui_source", "name", "VTextField", "RSS 名称"),
+              _nested("rss_sources", "ui_source", "enabled", "VSwitch", "启用此 RSS")),
         _nested("rss_sources", "ui_source", "url", "VTextField", "RSS 地址", autocomplete="off"),
-        _row(_nested("rss_sources", "ui_source", "interval", "VTextField", "刷新间隔（分钟）",
-                     placeholder="留空使用全局 Cron"),
-             _nested("rss_sources", "ui_source", "initial", "VSelect", "首次读取", items=_options(
-                 ("处理当前条目", "all"), ("只处理此后新增的条目", "new_only"),
-             ))),
+        _grid(_nested("rss_sources", "ui_source", "interval", "VTextField", "刷新间隔（分钟）",
+                      placeholder="留空使用全局 Cron"),
+              _nested("rss_sources", "ui_source", "initial", "VSelect", "首次读取", items=_options(
+                  ("处理当前条目", "all"), ("只处理此后新增的条目", "new_only"),
+              ))),
         _nested("rss_sources", "ui_source", "template", "VSelect", "规则来源", items=_expr(
             "[{title: '此 RSS 的独立规则', value: ''}, ...model.rule_templates.map("
             "t => ({title: t.name || '未命名模板', value: t.id}))]"
         )),
-        {"component": "div", "props": {"show": _expr(f"!{source}?.template")}, "content":
-            _rule_editor("rss_sources", "ui_source")},
+        _stack(_rule_editor("rss_sources", "ui_source"), show=_expr(f"!{source}?.template")),
         _node("VAlert", type="warning", variant="tonal", text=_expr(f"{source}?.legacy_rules || ''"),
               show=_expr(f"Boolean({source}?.legacy_rules)")),
         _button("确认已修正旧规则", f"delete {source}.legacy_rules;",
                 show=_expr(f"Boolean({source}?.legacy_rules)")),
-    ]})
-    template_items = _selector("rule_templates", "ui_template", "选择模板", {"name": "", **RULE_DEFAULTS}, "规则")
-    template_items.append({"component": "div", "props": {"show": _expr(f"Boolean({template})")}, "content": [
+    ], show=_expr(f"Boolean({source})")))
+    template_items = _selector("rule_templates", "ui_template", "选择模板", {"name": "", **RULE_DEFAULTS},
+                               "模板", "还没有规则模板")
+    template_items.append(_stack([
         _nested("rule_templates", "ui_template", "name", "VTextField", "模板名称"),
         *_rule_editor("rule_templates", "ui_template"),
-    ]})
+    ], show=_expr(f"Boolean({template})")))
     api = json.dumps(f"plugin/{plugin_id}/preview")
     preview = _button("测试当前 RSS 规则",
         f"const source = {source}; if (!source) return; "
@@ -115,30 +144,40 @@ def form(downloads, plugin_id):
         "size_gib: model.ui_preview_size || ''}).then(result => { "
         "model.ui_preview_result = result.message; model.ui_preview_pass = result.matched; "
         "}).catch(() => { model.ui_preview_result = '规则预览请求失败'; model.ui_preview_pass = false; });",
-        disabled=_expr(f"!{source}"))
-    return [{"component": "VForm", "content": [
+        color="primary", disabled=_expr(f"!{source}"))
+    preview_items = [
+        _grid(_field("VTextField", "ui_preview_title", "样本标题"),
+              _field("VTextField", "ui_preview_size", "样本大小（GiB）")),
+        _field("VTextarea", "ui_preview_description", "样本描述", rows=2),
+        {"component": "div", "content": [preview]},
+        _node("VAlert", text=_expr("model.ui_preview_result"), variant="tonal", density="compact", **{
+            "type": _expr("model.ui_preview_pass ? 'success' : 'info'"),
+            "show": _expr("Boolean(model.ui_preview_result)"),
+        }),
+    ]
+    return [{"component": "VForm", "content": [_stack([
         _card("运行设置", [
-            _row(_field("VSwitch", "enabled", "启用插件"), _field("VSwitch", "onlyonce", "立即运行一次")),
-            _row(_field("VCronField", "cron", "全局 Cron"),
-                 _field("VSelect", "action", "动作", items=_options(("订阅", "subscribe"), ("下载", "download")))),
-            _row(_field("VSelect", "downloader", "下载器", items=downloads, show="action === 'download'"),
-                 _field("VTextField", "save_path", "保存目录", placeholder="留空自动", show="action === 'download'")),
-            _row(_field("VSwitch", "by_quality", "按画质分档去重", show="action === 'download'"),
-                 _field("VSwitch", "proxy", "使用代理服务器")),
-            _row(_field("VSwitch", "filter", "使用订阅优先级规则"),
-                 _field("VSwitch", "notify", "发送订阅通知", show="action === 'subscribe'")),
-            _field("VSwitch", "clear", "清理历史记录"),
+            _grid(_field("VSwitch", "enabled", "启用插件"), _field("VSwitch", "onlyonce", "立即运行一次")),
+            _grid(_field("VSelect", "action", "动作", items=_options(("订阅", "subscribe"), ("下载", "download"))),
+                  _field("VCronField", "cron", "全局 Cron")),
+            _stack([
+                _grid(_field("VSelect", "downloader", "下载器", items=downloads),
+                      _field("VTextField", "save_path", "保存目录", placeholder="留空自动"),
+                      _field("VTextField", "daily_download_limit", "每日自动下载上限（个种子）",
+                             type="number", min=0, step=1, hint="所有 RSS 共用，0 为不限", persistentHint=True)),
+            ], show="action === 'download'"),
+            _grid(
+                _field("VSwitch", "proxy", "使用代理服务器"),
+                _field("VSwitch", "filter", "使用订阅优先级规则"),
+                _field("VSwitch", "by_quality", "按画质分档去重", show="action === 'download'"),
+                _field("VSwitch", "notify", "发送订阅通知", show="action === 'subscribe'"),
+                _field("VSwitch", "clear", "清理历史记录"),
+                minimum=180,
+            ),
         ]),
         _card("RSS 地址与规则", source_items),
-        _card("规则模板", template_items),
-        _card("离线规则预览", [
-            _row(_field("VTextField", "ui_preview_title", "样本标题"),
-                 _field("VTextField", "ui_preview_size", "样本大小（GiB）")),
-            _field("VTextarea", "ui_preview_description", "样本描述", rows=2),
-            preview,
-            _node("VAlert", text=_expr("model.ui_preview_result"), variant="tonal", **{
-                "class": "mt-3", "type": _expr("model.ui_preview_pass ? 'success' : 'info'"),
-                "show": _expr("Boolean(model.ui_preview_result)"),
-            }),
-        ]),
-    ]}]
+        {"component": "VExpansionPanels", "props": {"multiple": True, "class": "ga-2"}, "content": [
+            _panel("规则模板", template_items),
+            _panel("离线规则预览", preview_items),
+        ]},
+    ])]}]

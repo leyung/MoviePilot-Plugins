@@ -3,6 +3,7 @@
 from datetime import datetime
 from threading import Lock
 from time import time
+from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger
 from pydantic import BaseModel, Field
@@ -31,7 +32,7 @@ _DESCRIPTION = "为每个 RSS 设置独立规则，添加订阅或查重后直�
 _DEFAULTS = {
     "enabled": False, "onlyonce": False, "notify": True, "cron": "*/30 * * * *",
     "action": "subscribe", "proxy": False, "filter": False, "by_quality": False,
-    "downloader": "", "save_path": "", "clear": False,
+    "downloader": "", "save_path": "", "daily_download_limit": 0, "clear": False,
 }
 
 class PreviewSample(BaseModel):
@@ -48,7 +49,7 @@ class RssSubscribeRules(_PluginBase):
     plugin_name = "自定义 RSS 订阅增强"
     plugin_desc = _DESCRIPTION
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/rss.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "leyung"
     author_url = "https://github.com/leyung"
     project_url = "https://github.com/leyung/MoviePilot-Plugins"
@@ -66,6 +67,7 @@ class RssSubscribeRules(_PluginBase):
         self._errors = []
         self._cron = None
         self._running = False
+        self._daily_download_limit = 0
 
     def init_plugin(self, config: dict | None = None):
         self.stop_service()
@@ -76,6 +78,17 @@ class RssSubscribeRules(_PluginBase):
         self._config["rss_sources"] = normalize_rows(sources, FEED_DEFAULTS)
         self._config["rule_templates"] = normalize_rows(raw.get("rule_templates"), {"name": "", **RULE_DEFAULTS})
         self._feeds, self._errors = compile_feeds(self._config["rss_sources"], self._config["rule_templates"])
+        raw_limit = self._config["daily_download_limit"]
+        try:
+            limit = int(("" if raw_limit is None else str(raw_limit)).strip() or "0")
+            if limit < 0:
+                raise ValueError
+        except ValueError:
+            self._daily_download_limit = None
+            if self._config["action"] == "download":
+                self._errors.append("每日自动下载上限须为非负整数，已暂停提交下载")
+        else:
+            self._daily_download_limit = self._config["daily_download_limit"] = limit
         try:
             self._cron = CronTrigger.from_crontab(self._config["cron"] or _DEFAULTS["cron"], timezone=settings.TZ)
         except ValueError:
@@ -145,9 +158,20 @@ class RssSubscribeRules(_PluginBase):
         keys = (source_key(source) for source in self._config["rss_sources"])
         return FeedSchedule(self.get_data("rss_schedule") or {}, self._feeds, self._cron, keys)
 
+    def _daily_download_usage(self) -> tuple[str, int]:
+        day = datetime.fromtimestamp(time(), tz=ZoneInfo(settings.TZ)).date().isoformat()
+        usage = self.get_data("daily_download_usage") or {}
+        return day, usage["count"] if usage.get("day") == day else 0
+
+    def _daily_limit_reached(self) -> bool:
+        limit = self._daily_download_limit
+        return bool(limit and self._daily_download_usage()[1] >= limit)
+
     def _refresh(self, force: bool = False):
-        feeds = RssHelper()
         direct = self._config["action"] == "download"
+        if direct and self._daily_download_limit is None:
+            return
+        feeds = RssHelper()
         download = DownloadChain() if direct else None
         subscribe = None if direct else SubscribeChain()
         downloader = self._config["downloader"] or None
@@ -159,6 +183,8 @@ class RssSubscribeRules(_PluginBase):
         schedule = self._schedule()
         feeds_by_age = sorted(self._feeds, key=lambda feed: schedule.feeds[feed.key].get("last", 0))
         for feed in feeds_by_age:
+            if direct and self._daily_limit_reached():
+                break
             now = time()
             due = schedule.next_at(feed, now)
             if not force and (due is None or due > now):
@@ -178,7 +204,11 @@ class RssSubscribeRules(_PluginBase):
             self.save_data("rss_schedule", schedule.snapshot())
             accepted = 0
             unavailable = None
+            quota_reached = False
             for entry in items:
+                if direct and self._daily_limit_reached():
+                    quota_reached = True
+                    break
                 try:
                     record = self._process_entry(entry, feed, filter_groups, download, subscribe, coverage)
                 except SnapshotUnavailable as error:
@@ -189,12 +219,17 @@ class RssSubscribeRules(_PluginBase):
                     logger.warning(f"[{self.plugin_name}] {feed.label} 条目处理失败（{type(error).__name__}）")
                     continue
                 if record:
+                    if direct:
+                        day, count = self._daily_download_usage()
+                        self.save_data("daily_download_usage", {"day": day, "count": count + 1})
                     history.append(record)
                     accepted += 1
             if unavailable:
                 schedule.failed(feed, time(), unavailable)
             else:
                 status = f"已刷新，成功处理 {accepted} 个条目"
+                if quota_reached:
+                    status += "，已达到每日下载上限"
                 schedule.succeeded(feed, status)
                 logger.info(f"[{self.plugin_name}] {feed.label} {status}")
             self.save_data("rss_schedule", schedule.snapshot())
@@ -267,9 +302,11 @@ class RssSubscribeRules(_PluginBase):
         downloads = [{"title": "由 MoviePilot 自动选择", "value": ""}]
         downloads.extend({"title": name, "value": name} for name in DownloaderHelper().get_configs())
 
-        defaults = {**_DEFAULTS, "rss_sources": self._config.get("rss_sources", []),
-                    "rule_templates": self._config.get("rule_templates", []),
-                    "ui_source": 0, "ui_template": 0, "ui_preview_title": "",
+        rss_sources = self._config.get("rss_sources", [])
+        rule_templates = self._config.get("rule_templates", [])
+        defaults = {**_DEFAULTS, "rss_sources": rss_sources, "rule_templates": rule_templates,
+                    "ui_source": 0 if rss_sources else None, "ui_template": 0 if rule_templates else None,
+                    "ui_preview_title": "",
                     "ui_preview_description": "", "ui_preview_size": "",
                     "ui_preview_result": "", "ui_preview_pass": False}
         return form(downloads, type(self).__name__), defaults
@@ -279,6 +316,14 @@ class RssSubscribeRules(_PluginBase):
             {"component": "VAlert", "props": {"type": "warning", "text": error}}
             for error in self._errors
         ]
+        if self._config["action"] == "download" and self._daily_download_limit is not None:
+            day, count = self._daily_download_usage()
+            limit = self._daily_download_limit
+            status = f"{day} 已提交 {count} 个种子，每日上限 {limit or '不限'}"
+            reached = bool(limit and count >= limit)
+            if reached:
+                status += f"。额度将在 {settings.TZ} 次日 00:00 重置。"
+            page.append({"component": "VAlert", "props": {"type": "warning" if reached else "info", "text": status}})
         if self._feeds:
             schedule = self._schedule()
             now = time()

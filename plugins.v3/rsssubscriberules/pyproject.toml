@@ -1,5 +1,5 @@
 [project]
 name = "moviepilot-plugin-rsssubscriberules"
-version = "1.1.0"
+version = "1.1.1"
 requires-python = ">=3.14"
 dependencies = ["regex>=2024.11.6,<2027"]

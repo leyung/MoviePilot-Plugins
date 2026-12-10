@@ -1,4 +1,5 @@
 from copy import copy
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -348,3 +349,68 @@ def test_rss_failure_uses_backoff_without_blocking_other_host(plugin, monkeypatc
     now[0] += 60
     check()
     assert plugin.feed.parse.call_count == 4
+
+
+def test_daily_limit_is_shared_and_counts_only_successful_downloads(plugin, monkeypatch):
+    monkeypatch.setattr(rss, "settings", SimpleNamespace(TZ="Asia/Shanghai"))
+    monkeypatch.setattr(rss, "time", lambda: datetime(2026, 12, 10, 0, tzinfo=timezone.utc).timestamp())
+    feed_c = "https://other.example/rss"
+    plugin.feed.parse.side_effect = [
+        [entry("E01 1080p-RAW"), entry(), entry("E02 1080p")],
+        [entry("E02 1080p"), entry("E03 1080p"), entry("E04 1080p")],
+    ]
+    plugin.download.download_single.side_effect = [None, "second", "third"]
+    plugin.run(daily_download_limit="2", rss_sources=[
+        {"id": "a", "url": FEED_A, "exclude": "RAW"},
+        {"id": "b", "url": FEED_B},
+        {"id": "c", "url": feed_c, "initial": "new_only"},
+    ])
+    assert [call.args[0] for call in plugin.feed.parse.call_args_list] == [FEED_A, FEED_B]
+    assert [call.kwargs["context"].meta_info.episode_list
+            for call in plugin.download.download_single.call_args_list] == [[1], [2], [3]]
+    assert plugin.storage["daily_download_usage"] == {"day": "2026-12-10", "count": 2}
+    states = plugin.storage["rss_schedule"]["feeds"]
+    assert "已达到每日下载上限" in states[rss.source_key({"id": "b", "url": FEED_B})]["status"]
+    assert states[rss.source_key({"id": "c", "url": feed_c})] == {}
+    assert "已提交 2 个种子" in plugin.instance.get_page()[0]["props"]["text"]
+
+
+def test_daily_limit_survives_reload_and_resets_at_moviepilot_midnight(plugin, monkeypatch):
+    monkeypatch.setattr(rss, "settings", SimpleNamespace(TZ="Asia/Shanghai"))
+    now = [datetime(2026, 12, 10, 15, 58, tzinfo=timezone.utc).timestamp()]
+    monkeypatch.setattr(rss, "time", lambda: now[0])
+    one_off = Mock(return_value=True)
+    monkeypatch.setattr(rss.scheduler, "add_plugin_once_job", one_off)
+    monkeypatch.setattr(plugin.instance, "del_data", lambda key: plugin.storage.pop(key, None))
+    config = {"enabled": True, "action": "download", "rss_sources": [
+        {"id": "a", "url": FEED_A, "interval": "1"},
+    ]}
+    plugin.instance.init_plugin(config)
+    plugin.instance.check()
+    assert plugin.storage["daily_download_usage"] == {"day": "2026-12-10", "count": 1}
+
+    plugin.feed.parse.return_value = [entry("E02 1080p")]
+    plugin.instance.init_plugin({**config, "daily_download_limit": 1, "onlyonce": True, "clear": True})
+    assert "history" not in plugin.storage
+    one_off.call_args.args[2]()
+    now[0] += 60
+    plugin.instance.check()
+    assert plugin.feed.parse.call_count == 1
+    plugin.download.download_single.assert_called_once()
+
+    now[0] += 60
+    plugin.instance.check()
+    assert plugin.download.download_single.call_count == 2
+    assert plugin.storage["daily_download_usage"] == {"day": "2026-12-11", "count": 1}
+
+    plugin.instance.init_plugin({**config, "action": "subscribe", "daily_download_limit": 1, "onlyonce": True})
+    one_off.call_args.args[2]()
+    plugin.subscribe.add.assert_called_once()
+    assert plugin.storage["daily_download_usage"] == {"day": "2026-12-11", "count": 1}
+
+
+@pytest.mark.parametrize("limit", (-1, "1.5", "invalid"))
+def test_invalid_daily_limit_pauses_direct_downloads(plugin, limit):
+    plugin.run(daily_download_limit=limit)
+    plugin.download.download_single.assert_not_called()
+    assert "须为非负整数" in plugin.instance.get_page()[0]["props"]["text"]

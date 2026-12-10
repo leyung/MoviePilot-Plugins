@@ -2,6 +2,8 @@ from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from app.schemas.system import TransferDirectoryConf
 from app.plugins.qbfilebatch import QbFileBatch
 from app.plugins.qbfilebatch import batch as batch_module
@@ -98,15 +100,18 @@ def setup_plugin(monkeypatch, tmp_path, transfer_type="copy", limit=40):
     return instance, qb, directory
 
 
-def test_download_triggers_transfer_and_waits_for_verified_result(monkeypatch, tmp_path):
+@pytest.mark.parametrize("auto_directory", [False, True])
+def test_download_triggers_transfer_and_waits_for_verified_result(monkeypatch, tmp_path, auto_directory):
     import app.plugins.qbfilebatch as plugin_module
 
     instance, qb, directory = setup_plugin(monkeypatch, tmp_path)
+    if auto_directory:
+        instance.init_plugin({key: value for key, value in instance._config.items() if key != "directory"})
     source = tmp_path / "downloads" / qb.files[1]["name"]
     target = tmp_path / "library" / "organized.mkv"
     source.parent.mkdir()
     history = SimpleNamespace(
-        id=7, date="2026-12-04 12:00:00",
+        id=7, date="2026-12-04 12:00:00", mode="copy",
         src_fileitem={"path": str(source), "type": "file", "storage": "local"},
         dest_fileitem={"path": str(target), "type": "file", "storage": "local"},
     )
@@ -119,9 +124,8 @@ def test_download_triggers_transfer_and_waits_for_verified_result(monkeypatch, t
         fileitem = kwargs.pop("fileitem")
         assert fileitem.path == str(source)
         assert fileitem.type == "file" and fileitem.size == 12 and fileitem.modify_time_ns
-        assert kwargs == {
-            "target_directory": directory, "background": False, "sync_extra_files": False,
-        }
+        destination = {"target_storage": "local"} if auto_directory else {"target_directory": directory}
+        assert kwargs == {"background": False, "sync_extra_files": False, **destination}
         calls.append(fileitem.path)
         if len(calls) == 1:
             return False, "暂时无法识别"
@@ -291,7 +295,7 @@ def test_low_space_pause_organizes_finished_files_without_touching_partial_files
         assert Path(fileitem.path) == finished
         target.hardlink_to(finished)
         history[fileitem.path] = [SimpleNamespace(
-            id=1, date="2026-12-04 12:00:00",
+            id=1, date="2026-12-04 12:00:00", mode="link",
             src_fileitem={"path": fileitem.path, "type": "file", "storage": "local"},
             dest_fileitem={"path": str(target), "type": "file", "storage": "local"},
         )]
@@ -328,12 +332,41 @@ def test_directory_selector_uses_moviepilot_configuration(monkeypatch, tmp_path)
     widgets = {column["content"][0]["props"]["model"]: column["content"][0] for column in columns}
     selector = widgets["directory"]
     assert selector["component"] == "VSelect"
-    assert selector["props"]["items"][0]["value"] == instance._config["directory"]
+    assert selector["props"]["items"][0]["value"] == defaults["directory"] == ""
+    assert selector["props"]["items"][1]["value"] == instance._config["directory"]
     assert "library_path" not in widgets and "library_path" not in defaults
     assert widgets["reserve_gib"]["props"]["label"] == "下载盘可用空间下限（GiB）"
     assert defaults["reserve_gib"] == 1
     assert defaults["tag"] == TAG
     assert instance._selected_directory() is directory
+    instance._config["directory"] = None
+    assert instance._selected_directory() is None
+
+
+@pytest.mark.parametrize("unsafe_target", ["outside_library", "softlink"])
+def test_automatic_directory_rejects_unsafe_organization_results(monkeypatch, tmp_path, unsafe_target):
+    import app.plugins.qbfilebatch as plugin_module
+
+    instance, _, _ = setup_plugin(monkeypatch, tmp_path)
+    source = tmp_path / "downloads" / "downloaded.mkv"
+    source.write_bytes(b"video")
+    if unsafe_target == "softlink":
+        target = tmp_path / "library" / "organized.mkv"
+        target.symlink_to(source)
+        error = "软链接"
+    else:
+        target = tmp_path / "organized.mkv"
+        target.write_bytes(b"video")
+        error = "不在对应的 MoviePilot 媒体库"
+    history = SimpleNamespace(
+        id=1, date="2026-12-04 12:00:00", mode="softlink" if unsafe_target == "softlink" else "copy",
+        src_fileitem={"path": str(source), "type": "file", "storage": "local"},
+        dest_fileitem={"path": str(target), "type": "file", "storage": "local"},
+    )
+    monkeypatch.setattr(plugin_module, "list_transfer_history", lambda *_: SimpleNamespace(items=[history]))
+    with pytest.raises(batch_module.BatchError, match=error):
+        instance._destination(source, [], None)
+    assert source.read_bytes() == b"video"
 
 
 def test_batch_waits_for_disk_space_after_hardlink_organization(monkeypatch, tmp_path):
@@ -357,7 +390,7 @@ def test_batch_waits_for_disk_space_after_hardlink_organization(monkeypatch, tmp
         target = tmp_path / "library" / source.name
         target.hardlink_to(source)
         history[fileitem.path] = [SimpleNamespace(
-            id=1, date="2026-12-04 12:00:00",
+            id=1, date="2026-12-04 12:00:00", mode="link",
             src_fileitem={"path": str(source), "type": "file", "storage": "local"},
             dest_fileitem={"path": str(target), "type": "file", "storage": "local"},
         )]

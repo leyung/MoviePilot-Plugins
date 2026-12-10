@@ -33,7 +33,7 @@ class QbFileBatch(_PluginBase):
     plugin_name = "qBittorrent 智能拆包下载"
     plugin_desc = _DESCRIPTION
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Qbittorrent_A.png"
-    plugin_version = "0.5.0"
+    plugin_version = "0.5.1"
     plugin_author = "leyung"
     author_url = "https://github.com/leyung"
     project_url = "https://github.com/leyung/MoviePilot-Plugins"
@@ -47,7 +47,7 @@ class QbFileBatch(_PluginBase):
         super().__init__()
         self._enabled = False
         self._config = _DEFAULTS.copy()
-        self._status = "请在插件设置中选择下载器和 MoviePilot 整理目录。"
+        self._status = "请在插件设置中选择 qBittorrent 下载器。"
 
     def init_plugin(self, config: dict | None = None):
         with self._run_lock:
@@ -103,9 +103,13 @@ class QbFileBatch(_PluginBase):
             ("VSwitch", "enabled", "启用智能拆包下载", {}),
             ("VSelect", "downloader", "qBittorrent 下载器", {"items": downloaders}),
             ("VTextField", "tag", "qBittorrent 种子标签", {"placeholder": _DEFAULTS["tag"]}),
-            ("VSelect", "directory", "MoviePilot 整理目录", {"items": directories}),
+            ("VSelect", "directory", "MoviePilot 整理目录（可选）", {
+                "items": [{"title": "按 MoviePilot 目录设置自动匹配", "value": ""}, *directories],
+                "clearable": True,
+            }),
             ("VTextField", "download_path", "专用下载目录（可选）", {
-                "placeholder": "/downloads/batch", "hint": "种子保存在所选整理目录的下载路径之外时填写。",
+                "placeholder": "/downloads/batch",
+                "hint": "可限定种子的实际保存目录。手选整理目录且种子保存在其下载路径之外时需填写。",
             }),
             ("VTextField", "reserve_gib", "下载盘可用空间下限（GiB）", {
                 "type": "number", "min": 0, "step": "any",
@@ -119,7 +123,7 @@ class QbFileBatch(_PluginBase):
         return [
             {"component": "VAlert", "props": {"type": "info", "variant": "tonal", "text": (
                 "为需要拆包的种子添加所设标签。插件按容量与下载盘可用空间选择每批文件，"
-                "并按所选 MoviePilot 目录自动整理。"
+                "并调用 MoviePilot 自动整理。"
             )}},
             {"component": "VForm", "content": [{
                 "component": "VRow", "content": [
@@ -233,7 +237,7 @@ class QbFileBatch(_PluginBase):
         explicit_path = str(self._config["download_path"] or "").strip()
         if explicit_path and path != Path(explicit_path):
             raise BatchError(f"种子保存目录 {remote} 经下载器路径映射后需与专用下载目录一致。")
-        if not explicit_path and (
+        if directory is not None and not explicit_path and (
             StorageHelper().get_storage_type(directory.storage or "local") != "local"
             or not directory.download_path or not path.is_relative_to(Path(directory.download_path))
         ):
@@ -276,8 +280,10 @@ class QbFileBatch(_PluginBase):
             directory.media_category_id or directory.media_category, directory.library_storage, directory.library_path,
         ], ensure_ascii=False)
 
-    def _selected_directory(self) -> TransferDirectoryConf:
+    def _selected_directory(self) -> TransferDirectoryConf | None:
         selected = self._config["directory"]
+        if not selected:
+            return None
         directories = [
             directory for directory in DirectoryHelper.get_dirs()
             if directory.library_path and self._directory_key(directory) == selected
@@ -333,17 +339,23 @@ class QbFileBatch(_PluginBase):
         if any(storage.get_storage_type(item.get("storage") or "local") != "local" for item in (original, target)):
             raise BatchError("请将源文件和媒体库挂载至 MoviePilot，以便核对整理结果。")
         target_path = Path(target.get("path") or "")
-        library = Path(directory.library_path)
         if (target.get("type") != "file" or not target_path.is_absolute()
-                or storage.get_storage_id(target.get("storage") or "local")
-                != storage.get_storage_id(directory.library_storage or "local")
-                or not target_path.is_relative_to(library) or ".." in target_path.parts
-                or target_path == source):
-            raise BatchError("整理记录未提供当前媒体库中的目标文件，已保留下载源文件。")
+                or ".." in target_path.parts or target_path == source):
+            raise BatchError("整理记录未提供有效的目标文件，已保留下载源文件。")
+        target_storage = storage.get_storage_id(target.get("storage") or "local")
+        directories = [directory] if directory is not None else DirectoryHelper.get_dirs()
+        if not any(
+            entry.library_path and target_path.is_relative_to(entry.library_path)
+            and target_storage == storage.get_storage_id(entry.library_storage or "local")
+            for entry in directories
+        ):
+            raise BatchError("整理目标不在对应的 MoviePilot 媒体库中，已保留下载源文件。")
+        if history.mode == "softlink" or target_path.is_symlink():
+            raise BatchError("MoviePilot 使用软链接整理，删除源文件会使入库文件失效。")
         return target_path
 
     @staticmethod
-    def _organize(source: Path, identity: list[int], directory: TransferDirectoryConf):
+    def _organize(source: Path, identity: list[int], directory: TransferDirectoryConf | None):
         _, _, size, mtime_ns, ctime_ns = identity
         fileitem = FileItem(
             storage="local", path=source.as_posix(), type="file",
@@ -352,6 +364,7 @@ class QbFileBatch(_PluginBase):
             modify_time_ns=mtime_ns, change_time_ns=ctime_ns,
         )
         # 交给宿主识别和命名。种子仍由插件管理，源文件由插件校验入库后回收。
+        destination = {"target_directory": directory} if directory is not None else {"target_storage": "local"}
         return TransferChain().do_transfer(
-            fileitem=fileitem, target_directory=directory, background=False, sync_extra_files=False,
+            fileitem=fileitem, background=False, sync_extra_files=False, **destination,
         )

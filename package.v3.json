@@ -3,13 +3,14 @@
     "name": "qBittorrent 智能体积调度",
     "description": "按剩余下载体积调度 qBittorrent 队列，支持加权排序、磁盘保护和死种检测",
     "labels": "下载管理,qBittorrent,队列,磁盘保护",
-    "version": "3.0.2",
+    "version": "3.0.3",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Qbittorrent_A.png",
     "author": "leyung",
     "level": 2,
     "system_version": ">=3.2.12,<4",
     "release": false,
     "history": {
+      "v3.0.3": "新增按下载器计算的最大并发下载任务数，默认不限数量。",
       "v3.0.2": "支持配置多个种子标签，命中任一标签的任务跳过智能体积调度。",
       "v3.0.1": "新增调度详情页，加载时写入插件日志，解决首次查看日志时日志文件尚未生成的问题。",
       "v3.0.0": "按 MoviePilot V3 SDK 重写体积调度、磁盘保护、死种检测与通知。"

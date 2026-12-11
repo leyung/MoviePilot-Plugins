@@ -42,6 +42,34 @@ def test_overflow_keeps_forced_and_prefers_low_speed():
     assert actions["超出并发体积，暂停"] == [fast]
 
 
+@pytest.mark.parametrize("saved_limit, expected_stops", [(None, ["larger"]), ("1", ["larger", "metadata"])])
+def test_download_limit_counts_queued_metadata_and_forced_tasks(saved_limit, expected_stops):
+    config = queue.normalize_config({"max_capacity_gb": 10, "max_active_downloads": saved_limit})
+    forced = torrent("forced", left=5, state="forcedDL")
+    larger = torrent("larger", left=6, added=3, state="queuedDL")
+    metadata = torrent("metadata", left=0, size=0, added=2, state="metaDL")
+    done = torrent("done", left=0, state="checkingDL")
+
+    actions = queue.choose_stops([forced, larger, metadata, done], [], queue.DiskBudget([], 0), config)
+
+    assert [task.hash for batch in actions.values() for task in batch] == expected_stops
+
+
+@pytest.mark.parametrize("limit, expected_starts", [(0, ["first", "second", "done"]), (2, ["first", "done"])])
+def test_start_batch_counts_each_download_but_allows_seeding(limit, expected_starts):
+    config = queue.normalize_config({"max_active_downloads": limit, **dict.fromkeys(queue.WEIGHT_KEYS, 0)})
+    queued = torrent("queued", state="queuedDL")
+    first = torrent("first", added=1)
+    second = torrent("second", added=2)
+    done = torrent("done", left=0, added=3)
+
+    starts, skipped, oversized = queue.choose_starts([queued], [first, second, done], queue.DiskBudget([], 0), config)
+
+    assert [task.hash for task in starts] == expected_starts
+    assert skipped == []
+    assert oversized is None
+
+
 def test_disk_budget_accounts_for_multiple_roots(tmp_path, monkeypatch):
     first = tmp_path / "a"
     second = tmp_path / "b"
@@ -145,7 +173,7 @@ def test_confirmed_dead_seed_is_excluded_from_fallback(running_plugin, monkeypat
 def test_excluded_tags_skip_actions_and_queue_capacity(running_plugin, monkeypatch):
     running_plugin.init_plugin({
         "enabled": True, "downloaders": ["one"], "max_capacity_gb": 5,
-        "exclude_tags": [" 手动 ", "保留, 手动", ""],
+        "exclude_tags": [" 手动 ", "保留, 手动", ""], "max_active_downloads": 1,
         "enable_dead_seed_detection": True, "dead_seed_action": "pause",
     })
     ignored_active = payload("ignored_active", "stalledDL", 8, tags="MOVIEPILOT, 手动")

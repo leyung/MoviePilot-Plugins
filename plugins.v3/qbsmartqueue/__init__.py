@@ -43,7 +43,7 @@ class QbSmartQueue(_PluginBase):
     plugin_name = "qBittorrent 智能体积调度"
     plugin_desc = _DESCRIPTION
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Qbittorrent_A.png"
-    plugin_version = "3.0.2"
+    plugin_version = "3.0.3"
     plugin_author = "leyung"
     author_url = "https://github.com/leyung"
     project_url = "https://github.com/leyung/MoviePilot-Plugins"
@@ -430,7 +430,10 @@ class QbSmartQueue(_PluginBase):
             [("downloaders", "下载器", "VSelect", {"items": downloaders, "multiple": True, "chips": True}),
              ("cron", "执行周期", "VCronField", {})],
             [("mponly", "仅 MoviePilot 任务", "VSwitch", {}),
-             ("max_capacity_gb", "最大并发下载体积 (GiB)", "VTextField", {"min": 0, "step": "any"})],
+             ("max_capacity_gb", "最大并发下载体积 (GiB)", "VTextField", {"min": 0, "step": "any"}),
+             ("max_active_downloads", "最大并发下载任务数", "VTextField",
+              {"min": 0, "step": 1, "hint": "每个下载器单独计算，0 表示不限数量。",
+               "persistent-hint": True})],
             [("exclude_tags", "跳过调度的种子标签", "VCombobox",
               {"multiple": True, "chips": True, "clearable": True, "delimiters": [","],
                "hint": "填写 qBittorrent 标签，按回车添加。命中任一标签即跳过调度。",

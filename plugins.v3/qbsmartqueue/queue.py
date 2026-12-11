@@ -20,6 +20,7 @@ DEFAULTS = {
     "downloaders": [],
     "cron": "*/2 * * * *",
     "max_capacity_gb": 35,
+    "max_active_downloads": 0,
     "weight_wait": 5,
     "weight_size": 3,
     "weight_seeders": 3,
@@ -58,7 +59,7 @@ def normalize_config(saved: dict) -> dict:
                 number = min(number, 10)
             if key in {"max_capacity_gb", "dead_seed_confirmed_hours"} and not number:
                 number = default
-            config[key] = number
+            config[key] = int(number) if key == "max_active_downloads" else number
         elif isinstance(default, list):
             values = [value] if isinstance(value, str) else value
             if not isinstance(values, (list, tuple)):
@@ -208,7 +209,7 @@ class DiskBudget:
 def choose_stops(
     active: list[Torrent], waiting: list[Torrent], disks: DiskBudget, config: dict
 ) -> dict[str, list[Torrent]]:
-    """先处理低空间磁盘，再按体积和低速宽容规则暂停过量任务。"""
+    """先处理低空间磁盘，再按体积、数量和低速宽容规则暂停过量任务。"""
     disk_stops = [
         torrent for torrent in active
         if torrent.state not in FORCED_STATES and disks.is_low(torrent)
@@ -216,42 +217,61 @@ def choose_stops(
     disk_hashes = {t.hash for t in disk_stops}
     remaining = [t for t in active if t.hash not in disk_hashes]
     capacity = int(config["max_capacity_gb"] * GIB)
+    limit = config["max_active_downloads"]
     left = sum(t.left for t in remaining)
+    active_count = sum(not t.complete for t in remaining)
     candidates = sorted(
-        (t for t in remaining if t.state not in FORCED_STATES and t.left),
+        (t for t in remaining if t.state not in FORCED_STATES and not t.complete),
         key=lambda t: (is_low_speed(t, config), -t.added, t.hash),
     )
-    overflow = []
+    volume_stops, count_stops = [], []
     for torrent in candidates:
-        if left <= capacity:
+        over_count = limit > 0 and active_count > limit
+        if left <= capacity and not over_count:
             break
+        if not torrent.left and not over_count:
+            continue
         # 防死锁放行的单个大任务已在运行时，避免每轮重复暂停并恢复。
         if (
-            len(remaining) - len(overflow) == 1
+            not over_count
+            and len(remaining) - len(volume_stops) - len(count_stops) == 1
             and torrent.left > capacity
             and disks.can_start(torrent)
             and not any(0 < t.left <= capacity and disks.can_start(t) for t in waiting)
         ):
             break
-        overflow.append(torrent)
+        if left > capacity and torrent.left:
+            volume_stops.append(torrent)
+        else:
+            count_stops.append(torrent)
         left -= torrent.left
-    return {"磁盘空间不足，暂停": disk_stops, "超出并发体积，暂停": overflow}
+        active_count -= 1
+    return {
+        "磁盘空间不足，暂停": disk_stops,
+        "超出并发体积，暂停": volume_stops,
+        "超出并发下载任务数，暂停": count_stops,
+    }
 
 
 def choose_starts(
     active: list[Torrent], waiting: list[Torrent], disks: DiskBudget, config: dict
 ) -> tuple[list[Torrent], list[Torrent], Torrent | None]:
-    """按评分填充容量，必要时放行单个大任务。"""
+    """按评分填充容量和下载名额，必要时放行单个大任务。"""
     capacity = int(config["max_capacity_gb"] * GIB)
+    limit = config["max_active_downloads"]
     left = sum(t.left for t in active)
+    active_count = sum(not t.complete for t in active)
     ranked = rank(waiting, tuple(config[key] for key in WEIGHT_KEYS))
     starts, disk_skips = [], []
     for torrent in ranked:
+        if not torrent.complete and limit > 0 and active_count >= limit:
+            continue
         if not disks.can_start(torrent):
             disk_skips.append(torrent)
         elif torrent.complete or left + torrent.left <= capacity:
             starts.append(torrent)
             left += torrent.left
+            active_count += not torrent.complete
             disks.reserve(torrent)
     if not active and not any(not t.complete for t in starts):
         blocked = {t.hash for t in disk_skips}

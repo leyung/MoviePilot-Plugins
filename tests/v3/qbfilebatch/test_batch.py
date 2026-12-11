@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.schemas.system import TransferDirectoryConf
-from app.plugins.qbfilebatch import QbFileBatch
+from app.plugins.qbfilebatch import QbFileBatch, RetryRequest
 from app.plugins.qbfilebatch import batch as batch_module
 
 HASH = "a" * 40
@@ -171,17 +171,17 @@ def test_download_triggers_single_file_transfer_and_waits_for_source_removal(
     assert qb.actions[-1] == ("files", [1], 0)
     assert source.exists() and not calls
     assert "暂时无法识别" in instance._step()
-    assert "暂时无法识别" in instance._step()
+    assert "等待带标签的种子停稳" in instance._step()
     assert source.is_file()
     assert calls == [str(source)]
-    assert qb.actions[-1] == ("files", [1], 0)
+    assert qb.actions[-2:] == [("files", [1], 0), "pause"]
 
     clock.now += 61
     instance.run_batch()
     assert calls == [str(source), str(source)]
     status = instance.get_page()[0]["props"]["text"]
     assert "已确认整理完成" in status
-    assert "等待带标签的种子停稳" in instance._step()
+    assert "下一批 1 个文件" in status
     if transfer_type == "move":
         assert not source.exists()
         assert "已处理 1/2 个视频" in status
@@ -189,10 +189,8 @@ def test_download_triggers_single_file_transfer_and_waits_for_source_removal(
         assert source.read_bytes() == b"first file!!"
         assert "已处理 0/2 个视频 · 待源文件移除 1 个" in status
         instance.init_plugin(instance._config)
-        assert "等待本批 1 个视频的下载源文件移除" in instance._step()
-        assert calls == [str(source), str(source)]
+        assert instance.get_data(f"batch:test:{HASH}")["awaiting_cleanup"][0]["index"] == 1
         source.unlink()
-    assert "下一批 1 个文件" in instance._step()
     instance._step()
     instance._step()
     assert qb.actions[-2:] == [("files", [0], 1), "recheck"]
@@ -436,7 +434,7 @@ def test_batch_waits_for_disk_space_after_hardlink_organization(monkeypatch, tmp
     assert (tmp_path / "library" / second.name).exists()
     free.free = 60
     assert "等待带标签的种子停稳" in instance._step()
-    assert "等待本批 2 个视频的下载源文件移除" in instance._step()
+    assert "等待释放足够空间" in instance._step()
     first.unlink()
     second.unlink()
     assert "等待释放足够空间" in instance._step()
@@ -447,6 +445,86 @@ def test_batch_waits_for_disk_space_after_hardlink_organization(monkeypatch, tmp
     assert "下一批 1 个文件" in instance._step()
 
 
+def test_failed_file_does_not_block_other_transfers_or_the_next_batch(monkeypatch, tmp_path):
+    instance, qb, _ = setup_plugin(monkeypatch, tmp_path)
+    instance._config["completion_action"] = "delete_with_files"
+    first = {"index": 0, "name": "bad.mkv", "size": 12, "priority": 1, "progress": 1}
+    second = {"index": 1, "name": "good.mkv", "size": 20, "priority": 1, "progress": 1}
+    third = {"index": 2, "name": "next.mkv", "size": 40, "priority": 0, "progress": 0}
+    save_in_progress_batch(instance, qb, [first, second])
+    qb.files.append(third)
+    root = Path(qb.torrent["save_path"])
+    for item in (first, second):
+        (root / item["name"]).write_bytes(b"x" * item["size"])
+    free = SimpleNamespace(free=60)
+    clock = SimpleNamespace(now=100)
+    monkeypatch.setattr(batch_module, "disk_usage", lambda _: free)
+    monkeypatch.setattr(batch_module, "time", lambda: clock.now)
+    calls = []
+    history = {}
+    monkeypatch.setattr(instance, "_previous_history", lambda source: history.get(source.name, []))
+
+    def organize(source, info, directory):
+        calls.append(source.name)
+        if source.name == first["name"] and calls.count(source.name) <= 4:
+            return False, "无法识别"
+        history[source.name] = [1, "success"]
+        return True, ""
+
+    monkeypatch.setattr(instance, "_organize", organize)
+    assert "取消选择 2 个" in instance._step()
+    assert "无法识别" in instance._step()
+    assert "等待带标签的种子停稳" in instance._step()
+    instance.init_plugin(instance._config)
+    assert "已确认整理完成：good.mkv" in instance._step()
+    assert calls == ["bad.mkv", "good.mkv"]
+    assert "等待释放足够空间" in instance._step()
+    free.free = 80
+    assert "下一批 1 个文件" in instance._step()
+    assert all((root / item["name"]).exists() for item in (first, second))
+    instance._step()
+    assert qb.actions[-1] == ("files", [2], 1)
+    instance._step()
+    qb.torrent["state"] = "pausedDL"
+    instance._step()
+    assert qb.actions[-1] == "resume"
+
+    for delay in batch_module.RETRY_DELAYS:
+        clock.now += delay - 1
+        attempt_count = calls.count("bad.mkv")
+        instance._step()
+        assert calls.count("bad.mkv") == attempt_count
+        clock.now += 1
+        assert "无法识别" in instance._step()
+    clock.now += 1800
+    instance._step()
+    assert calls.count("bad.mkv") == 4
+    assert "等待手动重试" in instance.get_page()[1]["content"][0]["props"]["text"]
+
+    (root / third["name"]).write_bytes(b"z" * third["size"])
+    third["progress"] = 1
+    instance._step()
+    instance._step()
+    (root / second["name"]).unlink()
+    (root / third["name"]).unlink()
+    instance._step()
+    assert "等待 1 个视频完成整理" in instance._step()
+    assert qb.torrent and (root / first["name"]).exists()
+
+    click = instance.get_page()[1]["content"][1]["events"]["click"]
+    assert click["method"] == "post" and click["api"] == "plugin/QbFileBatch/retry_organize"
+    assert not instance.retry_organize(RetryRequest(**(click["params"] | {"added_on": 99}))).success
+    assert instance.retry_organize(RetryRequest(**click["params"])).success
+    renamed = (root / first["name"]).rename(root / "bad.mkv.!qB")
+    assert "已确认整理完成：bad.mkv" in instance._step()
+    assert not renamed.exists()
+    assert (root / first["name"]).read_bytes() == b"x" * first["size"]
+    assert "等待 1 个视频的下载源文件移除" in instance._step()
+    assert qb.torrent and (root / first["name"]).exists()
+    (root / first["name"]).unlink()
+    assert "请求删除种子和文件" in instance._step()
+
+
 @pytest.mark.parametrize("action, delete_files", [("keep", None), ("delete_torrent", False), ("delete_with_files", True)])
 def test_completion_action_uses_recorded_organization(monkeypatch, tmp_path, action, delete_files):
     instance, qb, _ = setup_plugin(monkeypatch, tmp_path)
@@ -454,14 +532,17 @@ def test_completion_action_uses_recorded_organization(monkeypatch, tmp_path, act
     state = batch_module.BatchState(
         root=qb.torrent["save_path"], added_on=qb.torrent["added_on"],
         done={"0": qb.files[0]["name"]},
-        awaiting_cleanup=[batch_module.QueuedFile(1, qb.files[1]["name"], qb.files[1]["size"])],
     )
     source = Path(state.root) / qb.files[1]["name"]
     source.parent.mkdir()
     source.write_bytes(b"x" * qb.files[1]["size"])
+    state.awaiting_cleanup.append(batch_module.CompletedFile(
+        1, qb.files[1]["name"], qb.files[1]["size"], source_identity=batch_module.file_identity(source.stat()),
+    ))
+    renamed = source.rename(source.with_suffix(".mkv.!qB"))
     instance.save_data(f"batch:test:{HASH}", asdict(state))
-    assert "等待本批 1 个视频的下载源文件移除" in instance._step()
-    assert source.exists() and not qb.actions
+    assert "等待 1 个视频的下载源文件移除" in instance._step()
+    assert source.exists() and not renamed.exists() and not qb.actions
     source.unlink()
     if delete_files is None:
         assert "拆包下载完成" in instance._step()

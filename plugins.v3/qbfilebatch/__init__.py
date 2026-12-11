@@ -8,9 +8,13 @@ from re import fullmatch
 from threading import Lock
 
 from apscheduler.triggers.interval import IntervalTrigger
+from fastapi import Depends
+from pydantic import BaseModel
 
+from app.api.dependencies.auth import get_current_active_superuser
 from app.application.directory import DirectoryHelper
 from app.chain.transfer import TransferChain
+from app.schemas import Response
 from app.schemas.file import FileItem
 from app.schemas.system import TransferDirectoryConf
 from app.sdk.config import settings
@@ -19,7 +23,10 @@ from app.sdk.plugin import _PluginBase
 from app.sdk.queries import list_transfer_history
 from app.sdk.services import DownloaderHelper, StorageHelper
 
-from .batch import CHECKING, GIB, POLL_SECONDS, QUIET, UNAVAILABLE, Batch, BatchError, BatchState, TorrentFile
+from .batch import (
+    CHECKING, GIB, MAX_ORGANIZE_ATTEMPTS, POLL_SECONDS, QUIET, UNAVAILABLE,
+    Batch, BatchError, BatchState, TorrentFile,
+)
 
 _DESCRIPTION = "按标签接管种子，根据容量上限和磁盘可用空间分批下载，通过 MoviePilot 自动整理。"
 _DEFAULTS = {
@@ -28,6 +35,12 @@ _DEFAULTS = {
     "completion_action": "keep",
 }
 _HISTORY_PAGE = {"count": 1}
+
+
+class RetryRequest(BaseModel):
+    torrent_hash: str
+    added_on: int
+    file_index: int
 
 
 class _BatchTransferChain(TransferChain):
@@ -46,7 +59,7 @@ class QbFileBatch(_PluginBase):
     plugin_name = "qBittorrent 智能拆包下载"
     plugin_desc = _DESCRIPTION
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/Qbittorrent_A.png"
-    plugin_version = "0.7.0"
+    plugin_version = "0.8.0"
     plugin_author = "leyung"
     author_url = "https://github.com/leyung"
     project_url = "https://github.com/leyung/MoviePilot-Plugins"
@@ -60,12 +73,14 @@ class QbFileBatch(_PluginBase):
         super().__init__()
         self._enabled = False
         self._config = _DEFAULTS.copy()
+        self._retry_rows = []
         self._status = "请在插件设置中选择 qBittorrent 下载器。"
 
     def init_plugin(self, config: dict | None = None):
         with self._run_lock:
             self._config = _DEFAULTS | (config or {})
             self._enabled = bool(self._config["enabled"])
+            self._retry_rows = []
             self._status = "等待第一次检查。" if self._enabled else "智能拆包下载未启用。"
             logger.info(f"{self.plugin_name} v{self.plugin_version} 已加载。")
 
@@ -94,12 +109,51 @@ class QbFileBatch(_PluginBase):
         return []
 
     def get_api(self):
-        return []
+        return [{
+            "path": "/retry_organize",
+            "endpoint": self.retry_organize,
+            "methods": ["POST"],
+            "auth": "bear",
+            "dependencies": [Depends(get_current_active_superuser)],
+            "summary": "重新排队整理视频",
+        }]
+
+    def retry_organize(self, payload: RetryRequest) -> Response:
+        with self._run_lock:
+            name = str(self._config["downloader"] or "").strip()
+            if not self.get_state() or not fullmatch(r"[0-9a-fA-F]{40}", payload.torrent_hash):
+                return Response(success=False, message="当前没有可重试的整理任务。")
+            key = f"batch:{name}:{payload.torrent_hash}"
+            saved = self.get_data(key)
+            if saved is not None:
+                state = BatchState.from_saved(saved)
+                if state.added_on == payload.added_on:
+                    for item in state.awaiting_organize:
+                        if item.index == payload.file_index and item.organize_attempts:
+                            item.organize_attempts = 0
+                            item.organize_retry_at = 0
+                            item.organize_status = ""
+                            self.save_data(key, asdict(state))
+                            self._retry_rows = [row for row in self._retry_rows if row["params"] != payload.model_dump()]
+                            return Response(success=True, message="视频已重新排队，下一轮检查时会重试整理。")
+            return Response(success=False, message="该视频当前没有待重试的整理任务。")
 
     def get_page(self):
-        return [{"component": "VAlert", "props": {
+        page = [{"component": "VAlert", "props": {
             "type": "info", "variant": "tonal", "text": self._status, "style": "white-space: pre-wrap",
         }}]
+        for row in self._retry_rows:
+            page.append({"component": "div", "props": {"class": "mt-3"}, "content": [
+                {"component": "VAlert", "props": {
+                    "type": "warning", "variant": "tonal", "text": row["text"],
+                    "style": "white-space: pre-wrap; overflow-wrap: anywhere",
+                }},
+                {"component": "VBtn", "props": {"class": "mt-2", "variant": "tonal"}, "text": "重试整理",
+                 "events": {"click": {
+                     "api": f"plugin/{type(self).__name__}/retry_organize", "method": "post", "params": row["params"],
+                 }}},
+            ]})
+        return page
 
     def get_form(self):
         downloaders = [
@@ -174,6 +228,7 @@ class QbFileBatch(_PluginBase):
                 logger.info(f"[{self.plugin_name}] {status}")
 
     def _step(self):
+        self._retry_rows = []
         name = str(self._config["downloader"] or "").strip()
         tag = str(self._config["tag"] or "").strip()
         if not name:
@@ -223,23 +278,40 @@ class QbFileBatch(_PluginBase):
 
         results = []
         for torrent, state in tasks:
-            if active and torrent["hash"] != active:
+            allow_download = active is None or torrent["hash"] == active
+            if not allow_download and (state is None or not (state.awaiting_organize or state.awaiting_cleanup)):
                 continue
             try:
-                message, state = self._step_torrent(name, service, directory, torrent, state, reserve, limit)
+                message, state = self._step_torrent(
+                    name, service, directory, torrent, state, reserve, limit, allow_download=allow_download,
+                )
             except BatchError as error:
                 message = str(error)
             completed = len(state.done) if state else 0
             progress = f"{completed}/{len(state.queue)}" if state and state.queue is not None else str(completed)
             waiting_cleanup = len(state.awaiting_cleanup) if state else 0
             cleanup = f" · 待源文件移除 {waiting_cleanup} 个" if waiting_cleanup else ""
-            results.append(f"{torrent['name']} · 已处理 {progress} 个视频{cleanup}\n{message}")
-            if state and state.current:
-                waiting = len(tasks) - 1
-                if waiting:
-                    results.append(f"另有 {waiting} 个带标签的种子。")
-                break
+            waiting_organize = len(state.awaiting_organize) if state else 0
+            organize = f" · 待整理 {waiting_organize} 个" if waiting_organize else ""
+            results.append(f"{torrent['name']} · 已处理 {progress} 个视频{cleanup}{organize}\n{message}")
+            if state:
+                self._add_retry_rows(torrent, state)
+                if state.current and active is None:
+                    active = torrent["hash"]
+        skipped = len(tasks) - len(results)
+        if skipped:
+            results.append(f"另有 {skipped} 个带标签的种子。")
         return "\n\n".join(results)
+
+    def _add_retry_rows(self, torrent, state):
+        for item in state.awaiting_organize:
+            if not item.organize_attempts:
+                continue
+            status = "等待手动重试" if item.organize_attempts >= MAX_ORGANIZE_ATTEMPTS else "等待自动重试"
+            self._retry_rows.append({
+                "text": f"{torrent['name']} · {item.name}\n{status} · {item.organize_status}",
+                "params": {"torrent_hash": torrent["hash"], "added_on": state.added_on, "file_index": item.index},
+            })
 
     def _size_setting(self, key, label, minimum):
         try:
@@ -251,7 +323,7 @@ class QbFileBatch(_PluginBase):
             raise BatchError(f"{label}必须是{requirement}。")
         return int(value)
 
-    def _step_torrent(self, name, service, directory, torrent, state, reserve, limit):
+    def _step_torrent(self, name, service, directory, torrent, state, reserve, limit, *, allow_download):
         qb = service.instance
         torrent_hash = torrent["hash"]
 
@@ -298,6 +370,7 @@ class QbFileBatch(_PluginBase):
         )
         result = batch.step(
             state, status, [TorrentFile.from_qb(item) for item in files], piece_size, torrent.get("dlspeed") or 0,
+            allow_download=allow_download,
         )
         return result, state
 

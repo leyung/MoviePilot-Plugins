@@ -54,5 +54,20 @@
       "v1.1.0": "新增 RSS 规则卡片、模板及离线预览，支持逐源调度和可选画质分档，下载器查询失败时暂缓提交。",
       "v1.0.0": "支持每个 RSS 地址独立过滤，按媒体库、待整理下载任务和本轮提交去重。"
     }
+  },
+  "DirectoryPreflight": {
+    "name": "目录整理预检",
+    "description": "递归扫描影视目录，模拟整理并定位识别失败和目标路径问题。",
+    "labels": "文件整理,媒体识别,预检",
+    "version": "1.1.0",
+    "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/FileBrowser.png",
+    "author": "leyung",
+    "level": 2,
+    "system_version": ">=3.3.0,<4",
+    "release": false,
+    "history": {
+      "v1.1.0": "失败文件支持临时识别词测试，可将测试规则追加到 MoviePilot 自定义识别词。",
+      "v1.0.0": "支持本地目录递归预检、目标路径预览、失败复扫和 CSV 导出。"
+    }
   }
 }

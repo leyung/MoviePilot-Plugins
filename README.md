@@ -7,3 +7,4 @@
 | [qBittorrent 智能体积调度](plugins.v3/qbsmartqueue/README.md) | 3.2.12 至 3.x |
 | [qBittorrent 智能拆包下载](plugins.v3/qbfilebatch/README.md) | 3.3.0 至 3.x |
 | [自定义 RSS 订阅增强](plugins.v3/rsssubscriberules/README.md) | 3.3.0 至 3.x |
+| [目录整理预检](plugins.v3/directorypreflight/README.md) | 3.3.0 至 3.x |

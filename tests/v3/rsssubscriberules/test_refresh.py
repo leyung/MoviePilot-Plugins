@@ -244,6 +244,49 @@ def test_preview_uses_same_rules_as_refresh(plugin):
     plugin.download.download_single.assert_called_once()
 
 
+def test_feed_preview_applies_unsaved_rules_without_running_the_plugin(plugin):
+    match = entry()
+    outside_range = entry() | {"size": 5 * rss.GIB}
+    plugin.feed.parse.return_value = [match, entry("E02 2160p"), entry("E03 1080p-RAW"), outside_range,
+                                     entry() | {"size": float("nan")}, {"title": ""}]
+    result = plugin.instance.preview_feed(rss.FeedPreviewRequest(
+        url=f" {FEED_A} ", include="1080p", exclude="RAW", size="1-4", proxy=True,
+    ))
+
+    plugin.feed.parse.assert_called_once_with(FEED_A, proxy=True, timeout=10)
+    assert result["total"] == 6 and result["matched"] == 1
+    assert [item["reason"] for item in result["items"]] == [
+        "通过", "未命中包含正则", "命中排除正则", "种子大小超出范围", "缺少有效的种子大小", "缺少发行标题",
+    ]
+    assert result["items"][0]["size"] == "2.00 GiB"
+    assert "enclosure" not in result["items"][0]
+    assert not plugin.storage
+    plugin.instance.chain.recognize_media.assert_not_called()
+    plugin.download.download_single.assert_not_called()
+    plugin.subscribe.add.assert_not_called()
+
+
+def test_feed_preview_limits_items_without_losing_total(plugin):
+    plugin.feed.parse.return_value = [entry()] * (rss.FEED_PREVIEW_LIMIT + 1)
+    result = plugin.instance.preview_feed(rss.FeedPreviewRequest(url=FEED_A))
+    assert result["total"] == rss.FEED_PREVIEW_LIMIT + 1
+    assert len(result["items"]) == result["matched"] == rss.FEED_PREVIEW_LIMIT
+
+
+@pytest.mark.parametrize("payload", [{"url": "file:///tmp/rss"}, {"url": FEED_A, "include": "["}])
+def test_feed_preview_validates_before_fetching(plugin, payload):
+    assert "message" in plugin.instance.preview_feed(rss.FeedPreviewRequest(**payload))
+    plugin.feed.parse.assert_not_called()
+
+
+@pytest.mark.parametrize(("entries", "expected"), [(None, "过期"), (False, "读取失败")])
+def test_feed_preview_reports_fetch_errors(plugin, entries, expected):
+    plugin.feed.parse.return_value = entries
+    result = plugin.instance.preview_feed(rss.FeedPreviewRequest(url=FEED_A))
+    assert expected in result["message"]
+    assert "items" not in result
+
+
 def test_preview_limits_slow_regex(plugin):
     sample = rss.PreviewSample(title="a" * 1500 + "!", include=r"\A(a|aa)+\Z")
     assert plugin.instance.preview(sample)["message"] == "正则匹配超时"

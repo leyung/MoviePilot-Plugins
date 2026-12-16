@@ -2,7 +2,7 @@
 
 import json
 
-from .feeds import FEED_DEFAULTS, RULE_DEFAULTS
+from .feeds import FEED_DEFAULTS, FEED_PREVIEW_LIMIT, RULE_DEFAULTS
 
 
 def _node(component, **props):
@@ -14,7 +14,9 @@ def _expr(code):
 
 
 def _stack(contents, **props):
-    return {"component": "div", "props": {"class": "d-flex flex-column ga-3", **props}, "content": contents}
+    stack = {"component": "div", "props": {"class": "d-flex flex-column ga-3"}, "content": contents}
+    # Vuetify's d-flex uses !important and overrides FormRender's inline display rule.
+    return {"component": "div", "props": props, "content": [stack]} if props else stack
 
 
 def _grid(*fields, minimum=240):
@@ -102,6 +104,70 @@ def _selector(array, index, title, defaults, item_name, empty_text):
              "content": [select, empty, actions]}]
 
 
+def _feed_preview(source, plugin_id):
+    endpoint = json.dumps(f"plugin/{plugin_id}/preview-feed")
+    inputs = f'''(() => {{
+        const source = {source};
+        if (!source) return null;
+        const rule = source.template ? model.rule_templates.find(t => t.id === source.template) : source;
+        return {{
+            id: source.id, template: source.template, legacy: Boolean(source.legacy_rules), missing: !rule,
+            url: (source.url || '').trim(), proxy: Boolean(model.proxy),
+            include: rule?.include || '', exclude: rule?.exclude || '', size: rule?.size || '',
+            exclude_title_only: Boolean(rule?.exclude_title_only),
+        }};
+    }})()'''
+    state = "model.ui_feed_preview"
+    current = f"({state}?.key === JSON.stringify({inputs}))"
+    run = f'''
+        const request = {inputs};
+        if (!request?.url || {state}?.loading) return;
+        const key = JSON.stringify(request);
+        // Store preview state on the reactive model without including it in the host's config save.
+        if (!Object.hasOwn(model, 'ui_feed_preview')) {{
+            Object.defineProperty(model, 'ui_feed_preview', {{ writable: true, configurable: true }});
+        }}
+        if (request.legacy || request.missing) {{
+            const message = request.legacy ? '请先修正并确认迁移的旧规则' : '引用的规则模板已删除，请重新选择';
+            {state} = {{ key, message }};
+            return;
+        }}
+        {state} = {{ key, loading: true, message: '正在读取 RSS 并测试规则…' }};
+        const {{ id, template, legacy, missing, ...payload }} = request;
+        window.MoviePilotAPI.post({endpoint}, payload).then(result => {{
+            if (result.message) {{
+                {state} = {{ key, message: result.message }};
+                return;
+            }}
+            const {{ items, total, matched }} = result;
+            const message = !total ? '当前 RSS 没有条目' :
+                `已测试 ${{items.length}} / ${{total}} 条，通过 ${{matched}} 条，过滤 ${{items.length - matched}} 条`;
+            {state} = {{ key, message, items }};
+        }}).catch(() => {{
+            {state} = {{ key, message: '预测试请求失败，请重试' }};
+        }});
+    '''
+    return [
+        {"component": "div", "content": [_button(
+            "预测试当前 RSS", run, color="primary", loading=_expr(f"Boolean({state}?.loading)"),
+            disabled=_expr(f"!{source}?.url?.trim()"),
+        )]},
+        {"component": "div", "props": {"class": "text-body-2 text-medium-emphasis"},
+         "text": f"使用表单中的规则检查 RSS 条目，每次最多检查前 {FEED_PREVIEW_LIMIT} 条。"},
+        _stack([
+            _node("VAlert", text=_expr(f"{state}?.message || ''"), type="info", variant="tonal", density="compact"),
+            # FormRender always supplies a default slot. The virtual table uses its own body.
+            _node("VDataTableVirtual", headers=[
+                {"title": "种子标题", "key": "title", "cellProps": {"style": {"overflowWrap": "anywhere"}}},
+                {"title": "大小", "key": "size", "nowrap": True, "sortable": False},
+                {"title": "规则结果", "key": "reason", "nowrap": True, "sortable": False},
+            ], items=_expr(f"{state}?.items || []"), height=370, fixedHeader=True,
+                  density="compact", mobileBreakpoint="sm", itemValue="id",
+                  show=_expr(f"Boolean({state}?.items?.length)")),
+        ], show=_expr(current)),
+    ]
+
+
 def form(downloads, plugin_id):
     source = "model.rss_sources[model.ui_source]"
     template = "model.rule_templates[model.ui_template]"
@@ -124,6 +190,7 @@ def form(downloads, plugin_id):
               show=_expr(f"Boolean({source}?.legacy_rules)")),
         _button("确认已修正旧规则", f"delete {source}.legacy_rules;",
                 show=_expr(f"Boolean({source}?.legacy_rules)")),
+        *_feed_preview(source, plugin_id),
     ], show=_expr(f"Boolean({source})")))
     template_items = _selector("rule_templates", "ui_template", "选择模板", {"name": "", **RULE_DEFAULTS},
                                "模板", "还没有规则模板")

@@ -4,11 +4,12 @@ from dataclasses import dataclass
 from hashlib import sha256
 from math import isfinite
 import re
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import regex
 
 GIB = 1024**3
+FEED_PREVIEW_LIMIT = 100
 RULE_DEFAULTS = {"include": "", "exclude": "", "size": "", "exclude_title_only": False}
 FEED_DEFAULTS = {
     "name": "", "url": "", "enabled": True, "interval": "", "initial": "all",
@@ -16,7 +17,7 @@ FEED_DEFAULTS = {
 }
 
 
-def _amount(value) -> float | None:
+def torrent_size(value) -> float | None:
     try:
         amount = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -67,7 +68,7 @@ class Rule:
         except TimeoutError:
             return "正则匹配超时"
         if self.size:
-            amount = _amount(size)
+            amount = torrent_size(size)
             if amount is None:
                 return "缺少有效的种子大小"
             if not self.size[0] <= amount <= self.size[1]:
@@ -152,6 +153,22 @@ def _interval(value) -> int | None:
     return int(value)
 
 
+def parse_feed_url(url: str) -> SplitResult:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        raise ValueError("请输入有效的 HTTP 或 HTTPS RSS 地址") from None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or any(c.isspace() for c in url):
+        raise ValueError("请输入有效的 HTTP 或 HTTPS RSS 地址")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("RSS 端口无效") from None
+    if port == 0:
+        raise ValueError("RSS 端口无效")
+    return parsed
+
+
 def compile_feeds(sources: list[dict], templates: list[dict]) -> tuple[list[Feed], list[str]]:
     feeds, errors = [], []
     for index, source in enumerate(sources, start=1):
@@ -164,11 +181,7 @@ def compile_feeds(sources: list[dict], templates: list[dict]) -> tuple[list[Feed
         try:
             if source.get("legacy_rules"):
                 raise ValueError("旧规则含重复或无法识别的字段，请在卡片中确认并重新保存规则")
-            parsed = urlsplit(url)
-            if parsed.scheme not in ("http", "https") or not parsed.hostname or any(c.isspace() for c in url):
-                raise ValueError("请输入有效的 HTTP 或 HTTPS RSS 地址")
-            if parsed.port == 0:
-                raise ValueError("RSS 端口无效")
+            parsed = parse_feed_url(url)
             values = rule_values(source, templates)
             feeds.append(Feed(
                 source_key(source), label, url, parsed.hostname.rstrip(".").casefold(), _interval(source.get("interval")),

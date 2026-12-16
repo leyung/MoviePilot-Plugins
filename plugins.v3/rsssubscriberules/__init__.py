@@ -6,9 +6,11 @@ from time import time
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger
+from fastapi import Depends
 from pydantic import BaseModel, Field
 import regex
 
+from app.api.deps import get_current_active_superuser
 from app.chain.download import DownloadChain
 from app.chain.subscribe import SubscribeChain
 from app.schemas.types import MediaType, SystemConfigKey
@@ -22,8 +24,10 @@ from app.sdk.services import DownloaderHelper
 
 from .coverage import DownloadCoverage, season_episodes
 from .downloader import SnapshotUnavailable
-from .feeds import (FEED_DEFAULTS, GIB, RULE_DEFAULTS, Rule, compile_feeds, legacy_sources, migrate_feeds,
-                    normalize_rows, source_key)
+from .feeds import (
+    FEED_DEFAULTS, FEED_PREVIEW_LIMIT, GIB, RULE_DEFAULTS, Rule, compile_feeds, legacy_sources, migrate_feeds,
+    normalize_rows, parse_feed_url, source_key, torrent_size,
+)
 from .forms import form
 from .schedule import FeedSchedule
 
@@ -35,21 +39,31 @@ _DEFAULTS = {
     "downloader": "", "save_path": "", "daily_download_limit": 0, "clear": False,
 }
 
-class PreviewSample(BaseModel):
-    title: str = Field(default="", max_length=2048)
-    description: str = Field(default="", max_length=8192)
-    size_gib: str = Field(default="", max_length=32)
+
+
+class PreviewRule(BaseModel):
     include: str = Field(default="", max_length=8192)
     exclude: str = Field(default="", max_length=8192)
     size: str = Field(default="", max_length=80)
     exclude_title_only: bool = False
 
 
+class PreviewSample(PreviewRule):
+    title: str = Field(default="", max_length=2048)
+    description: str = Field(default="", max_length=8192)
+    size_gib: str = Field(default="", max_length=32)
+
+
+class FeedPreviewRequest(PreviewRule):
+    url: str = Field(max_length=8192)
+    proxy: bool = False
+
+
 class RssSubscribeRules(_PluginBase):
     plugin_name = "自定义 RSS 订阅增强"
     plugin_desc = _DESCRIPTION
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/rss.png"
-    plugin_version = "1.1.1"
+    plugin_version = "1.1.2"
     plugin_author = "leyung"
     author_url = "https://github.com/leyung"
     project_url = "https://github.com/leyung/MoviePilot-Plugins"
@@ -125,8 +139,12 @@ class RssSubscribeRules(_PluginBase):
         return []
 
     def get_api(self) -> list[dict]:
-        return [{"path": "/preview", "endpoint": self.preview, "methods": ["POST"],
-                 "auth": "bear", "summary": "离线 RSS 规则预览"}]
+        return [
+            {"path": "/preview", "endpoint": self.preview, "methods": ["POST"],
+             "auth": "bear", "summary": "离线 RSS 规则预览"},
+            {"path": "/preview-feed", "endpoint": self.preview_feed, "methods": ["POST"],
+             "auth": "bear", "dependencies": [Depends(get_current_active_superuser)], "summary": "RSS 条目规则预测试"},
+        ]
 
     def preview(self, sample: PreviewSample) -> dict:
         try:
@@ -135,6 +153,37 @@ class RssSubscribeRules(_PluginBase):
         except (ValueError, regex.error) as error:
             reason = f"规则或样本大小无效：{error}"
         return {"matched": reason is None, "message": reason or "通过当前 RSS 的过滤规则"}
+
+    def preview_feed(self, request: FeedPreviewRequest) -> dict:
+        url = request.url.strip()
+        try:
+            parse_feed_url(url)
+            rule = Rule.compile(request.model_dump())
+        except (ValueError, regex.error) as error:
+            return {"message": str(error)}
+
+        try:
+            entries = RssHelper().parse(url, proxy=request.proxy, timeout=10)
+        except Exception:
+            return {"message": "RSS 读取失败，请检查地址及代理设置"}
+        if entries is None:
+            return {"message": "RSS 地址可能已过期，请更新地址后重试"}
+        if not isinstance(entries, list):
+            return {"message": "RSS 读取失败，请检查地址及代理设置"}
+
+        rows = []
+        for index, entry in enumerate(entries[:FEED_PREVIEW_LIMIT]):
+            title = entry.get("title") or ""
+            size = torrent_size(entry.get("size"))
+            reason = rule.reject(title, entry.get("description") or "", size)
+            rows.append({
+                "id": index,
+                "title": title[:2048] if title.strip() else "（无标题）",
+                "size": f"{size / GIB:.2f} GiB" if size is not None else "—",
+                "reason": reason or "通过",
+                "matched": reason is None,
+            })
+        return {"items": rows, "total": len(entries), "matched": sum(row["matched"] for row in rows)}
 
     def stop_service(self):
         with self._lock:

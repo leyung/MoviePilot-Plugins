@@ -1,6 +1,7 @@
 <script setup>
 import { onMounted, ref } from 'vue'
 import RenderNode from './RenderNode.js'
+import { unwrapResponse } from './apiResponse.js'
 
 const props = defineProps({
   pluginId: { type: String, required: true },
@@ -10,16 +11,24 @@ const props = defineProps({
 const emit = defineEmits(['save', 'switch', 'close'])
 const nodes = ref([])
 const model = ref({ ...props.initialConfig })
-const loading = ref(false)
+const loading = ref(true)
 const error = ref(false)
+const formApi = {
+  async post(path, payload) {
+    return unwrapResponse(await props.api.post(path, payload))
+  },
+}
 
 async function load() {
   loading.value = true
   error.value = false
   try {
-    const result = await props.api.get(`plugin/form/${props.pluginId}`)
+    const result = unwrapResponse(await props.api.get(`plugin/form/${props.pluginId}`))
+    if (!Array.isArray(result?.conf) || !result.model || typeof result.model !== 'object' || Array.isArray(result.model)) {
+      throw new Error('无效的配置表单响应')
+    }
     nodes.value = result.conf
-    model.value = result.model
+    model.value = { ...props.initialConfig, ...result.model }
   } catch {
     error.value = true
   } finally {
@@ -46,7 +55,7 @@ onMounted(load)
       配置加载失败。
       <VBtn class="ml-2" size="small" variant="text" @click="load">重试</VBtn>
     </VAlert>
-    <RenderNode v-else :nodes="nodes" :model="model" :api="api" />
+    <RenderNode v-else :nodes="nodes" :model="model" :api="formApi" />
     <footer class="d-flex align-center justify-space-between flex-wrap ga-2 mt-4">
       <VBtn variant="tonal" prepend-icon="mdi-history" @click="emit('switch')">查看详情</VBtn>
       <VBtn color="primary" :disabled="loading || error || !nodes.length" @click="save">保存</VBtn>

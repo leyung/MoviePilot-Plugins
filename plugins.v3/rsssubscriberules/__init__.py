@@ -63,7 +63,7 @@ class RssSubscribeRules(_PluginBase):
     plugin_name = "自定义 RSS 订阅增强"
     plugin_desc = _DESCRIPTION
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/rss.png"
-    plugin_version = "1.1.3"
+    plugin_version = "1.1.4"
     plugin_author = "leyung"
     author_url = "https://github.com/leyung"
     project_url = "https://github.com/leyung/MoviePilot-Plugins"

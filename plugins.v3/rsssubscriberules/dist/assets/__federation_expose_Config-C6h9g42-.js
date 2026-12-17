@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { R as RenderNode } from './RenderNode-CoHcFoeV.js';
+import { R as RenderNode, u as unwrapResponse } from './apiResponse-DDjl__Pc.js';
 
 const {createElementVNode:_createElementVNode,resolveComponent:_resolveComponent,createVNode:_createVNode,openBlock:_openBlock,createBlock:_createBlock,createCommentVNode:_createCommentVNode,createTextVNode:_createTextVNode,withCtx:_withCtx,unref:_unref,createElementBlock:_createElementBlock} = await importShared('vue');
 
@@ -25,16 +25,24 @@ const props = __props;
 const emit = __emit;
 const nodes = ref([]);
 const model = ref({ ...props.initialConfig });
-const loading = ref(false);
+const loading = ref(true);
 const error = ref(false);
+const formApi = {
+  async post(path, payload) {
+    return unwrapResponse(await props.api.post(path, payload))
+  },
+};
 
 async function load() {
   loading.value = true;
   error.value = false;
   try {
-    const result = await props.api.get(`plugin/form/${props.pluginId}`);
+    const result = unwrapResponse(await props.api.get(`plugin/form/${props.pluginId}`));
+    if (!Array.isArray(result?.conf) || !result.model || typeof result.model !== 'object' || Array.isArray(result.model)) {
+      throw new Error('无效的配置表单响应')
+    }
     nodes.value = result.conf;
-    model.value = result.model;
+    model.value = { ...props.initialConfig, ...result.model };
   } catch {
     error.value = true;
   } finally {
@@ -95,8 +103,8 @@ return (_ctx, _cache) => {
             key: 2,
             nodes: nodes.value,
             model: model.value,
-            api: __props.api
-          }, null, 8, ["nodes", "model", "api"])),
+            api: formApi
+          }, null, 8, ["nodes", "model"])),
     _createElementVNode("footer", _hoisted_3, [
       _createVNode(_component_VBtn, {
         variant: "tonal",

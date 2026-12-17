@@ -43,4 +43,13 @@ const RenderNode = {
   setup: props => () => props.nodes.map((node, index) => renderNode(node, props.model, props.api, index)),
 };
 
-export { RenderNode as R };
+// MoviePilot’s plugin client can return either the host envelope or a raw plugin payload.
+function unwrapResponse(response) {
+  if (typeof response?.success === 'boolean' && typeof response.message === 'string' && 'data' in response) {
+    if (!response.success) throw new Error(response.message)
+    return response.data
+  }
+  return response
+}
+
+export { RenderNode as R, unwrapResponse as u };

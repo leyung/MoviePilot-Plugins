@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, ref, watch } from 'vue'
 import RenderNode from './RenderNode.js'
+import { unwrapResponse } from './apiResponse.js'
 
 const props = defineProps({
   pluginId: { type: String, required: true },
@@ -16,7 +17,7 @@ const fromDate = ref('')
 const toDate = ref('')
 const page = ref(1)
 const size = ref(20)
-const loading = ref(false)
+const loading = ref(true)
 const error = ref(false)
 const actions = [
   { title: '全部动作', value: '' },
@@ -54,7 +55,10 @@ async function load() {
   loading.value = true
   error.value = false
   try {
-    const result = await props.api.get(`plugin/${props.pluginId}/history`)
+    const result = unwrapResponse(await props.api.get(`plugin/${props.pluginId}/history`))
+    if (!Array.isArray(result?.status) || !Array.isArray(result.items)) {
+      throw new Error('无效的历史记录响应')
+    }
     nodes.value = result.status
     records.value = result.items.map((record, id) => ({ ...record, id }))
     page.value = 1

@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { R as RenderNode } from './RenderNode-CoHcFoeV.js';
+import { R as RenderNode, u as unwrapResponse } from './apiResponse-DDjl__Pc.js';
 
 const _export_sfc = (sfc, props) => {
   const target = sfc.__vccOpts || sfc;
@@ -51,7 +51,7 @@ const fromDate = ref('');
 const toDate = ref('');
 const page = ref(1);
 const size = ref(20);
-const loading = ref(false);
+const loading = ref(true);
 const error = ref(false);
 const actions = [
   { title: '全部动作', value: '' },
@@ -89,7 +89,10 @@ async function load() {
   loading.value = true;
   error.value = false;
   try {
-    const result = await props.api.get(`plugin/${props.pluginId}/history`);
+    const result = unwrapResponse(await props.api.get(`plugin/${props.pluginId}/history`));
+    if (!Array.isArray(result?.status) || !Array.isArray(result.items)) {
+      throw new Error('无效的历史记录响应')
+    }
     nodes.value = result.status;
     records.value = result.items.map((record, id) => ({ ...record, id }));
     page.value = 1;
@@ -281,6 +284,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-1c1d7f99"]]);
+const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-122c6054"]]);
 
 export { Page as default };

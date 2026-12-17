@@ -63,7 +63,7 @@ class RssSubscribeRules(_PluginBase):
     plugin_name = "自定义 RSS 订阅增强"
     plugin_desc = _DESCRIPTION
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/rss.png"
-    plugin_version = "1.1.2"
+    plugin_version = "1.1.3"
     plugin_author = "leyung"
     author_url = "https://github.com/leyung"
     project_url = "https://github.com/leyung/MoviePilot-Plugins"
@@ -138,12 +138,18 @@ class RssSubscribeRules(_PluginBase):
     def get_command() -> list[dict]:
         return []
 
+    @staticmethod
+    def get_render_mode() -> tuple[str, str]:
+        return "vue", "dist/assets"
+
     def get_api(self) -> list[dict]:
         return [
             {"path": "/preview", "endpoint": self.preview, "methods": ["POST"],
              "auth": "bear", "summary": "离线 RSS 规则预览"},
             {"path": "/preview-feed", "endpoint": self.preview_feed, "methods": ["POST"],
              "auth": "bear", "dependencies": [Depends(get_current_active_superuser)], "summary": "RSS 条目规则预测试"},
+            {"path": "/history", "endpoint": self.history, "methods": ["GET"],
+             "auth": "bear", "dependencies": [Depends(get_current_active_superuser)], "summary": "RSS 提交历史"},
         ]
 
     def preview(self, sample: PreviewSample) -> dict:
@@ -386,12 +392,7 @@ class RssSubscribeRules(_PluginBase):
                     status += f" · 下次可刷新 {date:%m-%d %H:%M %Z}"
                 statuses.append({"component": "VListItem", "props": {"title": feed.label, "subtitle": status}})
             page.append({"component": "VList", "content": statuses})
-        history = self.get_data("history") or []
-        if not history:
-            return page + [{"component": "p", "text": "暂无订阅或下载记录。"}]
-        return page + [{"component": "VList", "content": [
-            {"component": "VListItem", "props": {
-                "title": record["title"], "subtitle": f"{record['time']} · {record['action']}",
-            }}
-            for record in reversed(history)
-        ]}]
+        return page
+
+    def history(self) -> dict:
+        return {"status": self.get_page(), "items": list(reversed(self.get_data("history") or []))}

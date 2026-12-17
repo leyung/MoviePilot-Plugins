@@ -134,7 +134,7 @@ def _feed_preview(source, plugin_id):
         }}
         {state} = {{ key, loading: true, message: '正在读取 RSS 并测试规则…' }};
         const {{ id, template, legacy, missing, ...payload }} = request;
-        window.MoviePilotAPI.post({endpoint}, payload).then(result => {{
+        pluginApi.post({endpoint}, payload).then(result => {{
             if (result.message) {{
                 {state} = {{ key, message: result.message }};
                 return;
@@ -205,7 +205,7 @@ def form(downloads, plugin_id):
         "if (!rule) { model.ui_preview_result = '引用的规则模板已删除，请重新选择'; return; } "
         "if (source.legacy_rules) { model.ui_preview_result = '请先修正并确认迁移的旧规则'; return; } "
         "model.ui_preview_result = '正在测试规则…'; "
-        f"window.MoviePilotAPI.post({api}, {{include: rule.include || '', exclude: rule.exclude || '', "
+        f"pluginApi.post({api}, {{include: rule.include || '', exclude: rule.exclude || '', "
         "size: rule.size || '', exclude_title_only: Boolean(rule.exclude_title_only), "
         "title: model.ui_preview_title || '', description: model.ui_preview_description || '', "
         "size_gib: model.ui_preview_size || ''}).then(result => { "

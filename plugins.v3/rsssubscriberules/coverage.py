@@ -1,4 +1,4 @@
-"""合并媒体库、下载器快照和本轮已成功提交的媒体。"""
+"""合并媒体库、下载器快照和插件已成功提交的媒体。"""
 
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -84,19 +84,47 @@ def _normalized_name(value: str | None) -> str:
 
 
 class DownloadCoverage:
-    def __init__(self, chain, recognize_media, downloader: str | None, by_quality: bool = False):
+    def __init__(self, chain, recognize_media, downloader: str | None, by_quality: bool = False,
+                 submitted_history: dict | None = None):
         self.chain = chain
         self.recognize_media = recognize_media
         self.downloader = downloader
         self.by_quality = by_quality
         self._snapshot_error = None
-        self.submitted: dict[tuple, Coverage] = {}
+        history = submitted_history or {}
+        self.downloaded_titles = set(history.get("downloaded_titles", []))
+        self.submitted: dict[tuple, Coverage] = {
+            (MediaType(item["media_type"]), item["media_source"], item["media_id"],
+             item["episode_group"], item["quality"]): Coverage(
+                movie=item["movie"], seasons=set(item["seasons"]),
+                episodes={int(season): set(episodes) for season, episodes in item["episodes"].items()},
+                titles=set(item["titles"]), unknown=item["unknown"],
+            ) for item in history.get("coverage", [])
+        }
         self._tasks = None
         self._history: dict[tuple, tuple[Coverage, set[tuple]]] = {}
         self._parsed_tasks = None
         self._recognized = {}
         self._task_episodes = {}
         self._server_versions = {}
+
+    def history_snapshot(self) -> dict:
+        return {
+            "downloaded_titles": sorted(self.downloaded_titles),
+            "coverage": [
+                {
+                    "media_type": media_type.value, "media_source": media_source,
+                    "media_id": media_id, "episode_group": episode_group, "quality": tier,
+                    "movie": coverage.movie, "seasons": sorted(coverage.seasons),
+                    "episodes": {str(season): sorted(episodes) for season, episodes in coverage.episodes.items()},
+                    "titles": sorted(coverage.titles), "unknown": coverage.unknown,
+                }
+                for (media_type, media_source, media_id, episode_group, tier), coverage in self.submitted.items()
+            ],
+        }
+
+    def has_downloaded_title(self, title: str) -> bool:
+        return title.strip().casefold() in self.downloaded_titles
 
     def _movie_on_other_tier(self, library, tier: str) -> bool:
         key = library.server, str(library.itemid)
@@ -314,13 +342,18 @@ class DownloadCoverage:
         return "unknown", None
 
     def remember(self, title: str, meta, media: MediaInfo, selected: set[int] | None) -> None:
-        tier = quality(title) if self.by_quality else None
+        tier = quality(title)
         coverage = self.submitted.setdefault((*media_key(media), tier), Coverage())
         coverage.titles.add(title.casefold())
         if media.type == MediaType.MOVIE:
             coverage.movie = True
+            self.downloaded_titles.add(title.strip().casefold())
         elif media.type == MediaType.TV:
             seasons = season_episodes(meta, media)
+            requested = next(iter(seasons.values())) if len(seasons) == 1 else set()
+            if selected is None or (requested and requested <= selected):
+                # 完整提交过的发行标题可以直接判重；部分选集的合集仍需按已选集号核对。
+                self.downloaded_titles.add(title.strip().casefold())
             for season in seasons:
                 actual = selected if selected is not None and len(seasons) == 1 else set()
                 if not actual and len(seasons) == 1:

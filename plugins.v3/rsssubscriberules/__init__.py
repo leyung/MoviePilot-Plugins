@@ -37,6 +37,7 @@ _DEFAULTS = {
     "enabled": False, "onlyonce": False, "notify": True, "cron": "*/30 * * * *",
     "action": "subscribe", "proxy": False, "filter": False, "by_quality": False,
     "downloader": "", "save_path": "", "daily_download_limit": 0, "clear": False,
+    "reset_download_dedup": False,
 }
 
 
@@ -63,7 +64,7 @@ class RssSubscribeRules(_PluginBase):
     plugin_name = "自定义 RSS 订阅增强"
     plugin_desc = _DESCRIPTION
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/rss.png"
-    plugin_version = "1.1.4"
+    plugin_version = "1.1.5"
     plugin_author = "leyung"
     author_url = "https://github.com/leyung"
     project_url = "https://github.com/leyung/MoviePilot-Plugins"
@@ -113,11 +114,21 @@ class RssSubscribeRules(_PluginBase):
 
         self._running = True
         logger.info(f"[{self.plugin_name}] v{self.plugin_version} 已加载，共 {len(self._feeds)} 个有效 RSS 地址")
-        if self._config["clear"]:
+        reset = self._config["reset_download_dedup"]
+        if reset or self.get_data("download_dedup") is None:
+            # 旧版本只保存发行标题，无法还原合集实际选择的集号。
+            titles = [] if reset else [
+                record["title"].strip().casefold()
+                for record in (self.get_data("history") or [])
+                if record.get("action") == "下载" and record.get("title")
+            ]
+            self.save_data("download_dedup", {"downloaded_titles": sorted(set(titles)), "coverage": []})
+        clear = self._config["clear"]
+        if clear:
             self.del_data("history")
+        if reset or clear or legacy:
             self._config["clear"] = False
-            self.update_config(self._config)
-        elif legacy:
+            self._config["reset_download_dedup"] = False
             self.update_config(self._config)
         if self._config["onlyonce"] and self._feeds:
             if not scheduler.add_plugin_once_job(
@@ -230,7 +241,10 @@ class RssSubscribeRules(_PluginBase):
         download = DownloadChain() if direct else None
         subscribe = None if direct else SubscribeChain()
         downloader = self._config["downloader"] or None
-        coverage = DownloadCoverage(download, self.chain.recognize_media, downloader, self._config["by_quality"]) if direct else None
+        coverage = DownloadCoverage(
+            download, self.chain.recognize_media, downloader, self._config["by_quality"],
+            submitted_history=self.get_data("download_dedup"),
+        ) if direct else None
         filter_groups = (
             self.systemconfig.get(SystemConfigKey.SubscribeFilterRuleGroups) if self._config["filter"] else None
         )
@@ -275,6 +289,7 @@ class RssSubscribeRules(_PluginBase):
                     continue
                 if record:
                     if direct:
+                        self.save_data("download_dedup", coverage.history_snapshot())
                         day, count = self._daily_download_usage()
                         self.save_data("daily_download_usage", {"day": day, "count": count + 1})
                     history.append(record)
@@ -295,6 +310,9 @@ class RssSubscribeRules(_PluginBase):
         description = entry.get("description") or ""
         size = entry.get("size")
         if not title or not feed.matches(title, description, size):
+            return None
+        if coverage and coverage.has_downloaded_title(title):
+            logger.info(f"[{self.plugin_name}] 插件下载历史中已提交，跳过 {title}")
             return None
 
         meta = MetaInfo(title=title, subtitle=description)

@@ -1,5 +1,6 @@
 from copy import copy
 from datetime import datetime, timezone
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -199,6 +200,113 @@ def test_across_feeds_only_successful_submissions_block_other_versions(plugin, f
     plugin.run(feeds=f"{FEED_A}\n{FEED_B}")
     assert plugin.download.download_single.call_count == (1 if first_succeeded else 2)
     assert len(plugin.instance.save_data.call_args.args[1]) == 1
+
+
+def test_upgrade_uses_existing_successful_download_history(plugin):
+    downloaded = entry()["title"]
+    subscribed = entry("E02 1080p")["title"]
+    plugin.storage["history"] = [
+        {"title": downloaded.upper(), "time": "2026-12-18", "action": "下载"},
+        {"title": subscribed, "time": "2026-12-18", "action": "订阅"},
+    ]
+    plugin.feed.parse.return_value = [entry(), entry("E02 1080p")]
+    plugin.run()
+    assert set(plugin.storage["download_dedup"]["downloaded_titles"]) == {
+        downloaded.casefold(), subscribed.casefold(),
+    }
+    assert [call.kwargs["context"].torrent_info.title for call in
+            plugin.download.download_single.call_args_list] == [subscribed]
+
+
+def test_download_dedup_survives_reload_and_display_history_cleanup(plugin, monkeypatch):
+    plugin.run()
+    plugin.storage["download_dedup"] = json.loads(json.dumps(plugin.storage["download_dedup"]))
+    # MP's library and downloader snapshots no longer have any record of the previous submission.
+    plugin.feed.parse.return_value = [entry(), entry("E01 2160p-CHT"), entry("E02 1080p")]
+    monkeypatch.setattr(plugin.instance, "del_data", lambda key: plugin.storage.pop(key, None))
+    plugin.run(clear=True, feeds=FEED_B)
+    assert [call.kwargs["context"].meta_info.episode_list for call in
+            plugin.download.download_single.call_args_list] == [[1], [2]]
+    assert [record["title"] for record in plugin.storage["history"]] == [entry("E02 1080p")["title"]]
+    plugin.feed.parse.return_value = [entry()]
+    plugin.run()
+    assert plugin.download.download_single.call_count == 2
+
+
+def test_legacy_history_imported_before_display_cleanup_on_upgrade(plugin, monkeypatch):
+    plugin.storage["history"] = [{"title": entry()["title"], "action": "下载", "time": "2026-12-18"}]
+    monkeypatch.setattr(plugin.instance, "del_data", lambda key: plugin.storage.pop(key, None))
+    plugin.run(clear=True)
+    assert not plugin.storage["history"]
+    plugin.download.download_single.assert_not_called()
+    plugin.run()
+    plugin.download.download_single.assert_not_called()
+
+
+def test_previously_submitted_release_skips_recognition_after_reload(plugin):
+    plugin.run()
+    plugin.instance.chain.recognize_media.reset_mock()
+    plugin.instance.chain.recognize_media.side_effect = RuntimeError("recognition unavailable")
+    plugin.run()
+    plugin.download.download_single.assert_called_once()
+    plugin.instance.chain.recognize_media.assert_not_called()
+
+
+def test_persisted_movie_survives_display_history_rollover(plugin):
+    plugin.media.type = MediaType.MOVIE
+    plugin.feed.parse.return_value = [entry("1080p", "Example Movie 2026")]
+    plugin.run()
+    plugin.storage["history"] = [
+        {"title": f"Another subscription {index}", "action": "订阅", "time": "2026-12-18"}
+        for index in range(200)
+    ]
+    plugin.feed.parse.return_value = [entry("2160p", "Example Movie 2026")]
+    plugin.run()
+    plugin.download.download_single.assert_called_once()
+
+
+def test_persisted_partial_pack_only_blocks_successfully_selected_episodes(plugin):
+    pack = entry("E01-E03 1080p")
+    plugin.feed.parse.return_value = [pack]
+    plugin.instance.chain.media_exists.return_value = ExistMediaInfo(seasons={1: [1, 3]})
+    plugin.run()
+    assert plugin.download.download_single.call_args.kwargs["episodes"] == {2}
+    plugin.instance.chain.media_exists.return_value = None
+    plugin.run()
+    assert plugin.download.download_single.call_count == 2
+    assert plugin.download.download_single.call_args.kwargs["episodes"] == {1, 3}
+    plugin.run()
+    assert plugin.download.download_single.call_count == 2
+
+
+def test_persisted_downloads_keep_quality_for_later_policy_changes(plugin):
+    plugin.run(by_quality=False)
+    plugin.feed.parse.return_value = [entry("E01 2160p"), entry("E01 UHD -Other"), entry()]
+    plugin.run(by_quality=True)
+    assert plugin.download.download_single.call_count == 2
+    assert plugin.download.download_single.call_args.kwargs["context"].torrent_info.title == entry("E01 2160p")["title"]
+
+
+def test_failed_submission_remains_eligible_for_retry(plugin):
+    plugin.download.download_single.return_value = None
+    plugin.run()
+    assert not plugin.storage["download_dedup"]["coverage"]
+    plugin.download.download_single.return_value = "accepted"
+    plugin.run()
+    plugin.run()
+    assert plugin.download.download_single.call_count == 2
+
+
+def test_explicit_dedup_reset_allows_retry_without_importing_display_history_again(plugin):
+    plugin.storage["history"] = [{"title": entry()["title"], "action": "下载", "time": "2026-12-18"}]
+    plugin.run()
+    plugin.download.download_single.assert_not_called()
+    plugin.run(reset_download_dedup=True)
+    plugin.download.download_single.assert_called_once()
+    assert not plugin.instance._config["reset_download_dedup"]
+    assert len(plugin.storage["history"]) == 2
+    plugin.run()
+    plugin.download.download_single.assert_called_once()
 
 
 def test_subscribe_uses_per_feed_rules_and_original_chain(plugin):

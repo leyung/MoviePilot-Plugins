@@ -202,6 +202,20 @@ def test_across_feeds_only_successful_submissions_block_other_versions(plugin, f
     assert len(plugin.instance.save_data.call_args.args[1]) == 1
 
 
+@pytest.mark.parametrize("action", ("download", "subscribe"))
+@pytest.mark.parametrize("size, expected", ((2 * rss.GIB, 2 * rss.GIB), ("52428800", 52428800),
+                                             (None, None), (0, None), (float("nan"), None)))
+def test_history_saves_torrent_size_and_preserves_legacy_records(plugin, action, size, expected):
+    previous = {"title": "Old release", "action": "下载", "time": "2026-12-18"}
+    plugin.storage["history"] = [previous]
+    plugin.feed.parse.return_value = [entry() | {"size": size}]
+    plugin.run(action=action)
+    history = plugin.instance.history()["items"]
+    assert history[0]["size"] == expected
+    assert history[0]["action"] == ("下载" if action == "download" else "订阅")
+    assert history[1] == previous
+
+
 def test_upgrade_uses_existing_successful_download_history(plugin):
     downloaded = entry()["title"]
     subscribed = entry("E02 1080p")["title"]

@@ -26,6 +26,7 @@ const actions = [
 ]
 const headers = [
   { title: '标题', key: 'title', sortable: false },
+  { title: '种子大小', key: 'size', sortable: false, nowrap: true },
   { title: '动作', key: 'action', sortable: false, nowrap: true },
   { title: '提交时间', key: 'time', sortable: false, nowrap: true },
 ]
@@ -43,6 +44,17 @@ const filtered = computed(() => {
 })
 
 watch([query, action, fromDate, toDate, size], () => { page.value = 1 }, { flush: 'sync' })
+
+function formatTorrentSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—'
+  let amount = bytes
+  for (const unit of ['B', 'KiB', 'MiB', 'GiB', 'TiB']) {
+    if (amount < 1024 || unit === 'TiB') {
+      return `${amount.toFixed(unit === 'B' ? 0 : 2)} ${unit}`
+    }
+    amount /= 1024
+  }
+}
 
 function clearFilters() {
   query.value = ''
@@ -118,6 +130,7 @@ onMounted(load)
           density="compact"
         >
           <template #[`item.title`]="{ item }"><span class="history-title">{{ item.title }}</span></template>
+          <template #[`item.size`]="{ item }">{{ formatTorrentSize(item.size) }}</template>
           <template #[`item.action`]="{ item }">
             <VChip size="small" variant="tonal" :color="item.action === '下载' ? 'primary' : 'secondary'">{{ item.action }}</VChip>
           </template>

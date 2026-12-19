@@ -60,6 +60,7 @@ const actions = [
 ];
 const headers = [
   { title: '标题', key: 'title', sortable: false },
+  { title: '种子大小', key: 'size', sortable: false, nowrap: true },
   { title: '动作', key: 'action', sortable: false, nowrap: true },
   { title: '提交时间', key: 'time', sortable: false, nowrap: true },
 ];
@@ -77,6 +78,17 @@ const filtered = computed(() => {
 });
 
 watch([query, action, fromDate, toDate, size], () => { page.value = 1; }, { flush: 'sync' });
+
+function formatTorrentSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—'
+  let amount = bytes;
+  for (const unit of ['B', 'KiB', 'MiB', 'GiB', 'TiB']) {
+    if (amount < 1024 || unit === 'TiB') {
+      return `${amount.toFixed(unit === 'B' ? 0 : 2)} ${unit}`
+    }
+    amount /= 1024;
+  }
+}
 
 function clearFilters() {
   query.value = '';
@@ -263,6 +275,9 @@ return (_ctx, _cache) => {
                     [`item.title`]: _withCtx(({ item }) => [
                       _createElementVNode("span", _hoisted_9, _toDisplayString(item.title), 1)
                     ]),
+                    [`item.size`]: _withCtx(({ item }) => [
+                      _createTextVNode(_toDisplayString(formatTorrentSize(item.size)), 1)
+                    ]),
                     [`item.action`]: _withCtx(({ item }) => [
                       _createVNode(_component_VChip, {
                         size: "small",
@@ -284,6 +299,6 @@ return (_ctx, _cache) => {
 }
 
 };
-const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-122c6054"]]);
+const Page = /*#__PURE__*/_export_sfc(_sfc_main, [['__scopeId',"data-v-b7e9ea55"]]);
 
 export { Page as default };

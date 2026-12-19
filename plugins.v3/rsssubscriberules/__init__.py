@@ -64,7 +64,7 @@ class RssSubscribeRules(_PluginBase):
     plugin_name = "自定义 RSS 订阅增强"
     plugin_desc = _DESCRIPTION
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/rss.png"
-    plugin_version = "1.1.5"
+    plugin_version = "1.1.6"
     plugin_author = "leyung"
     author_url = "https://github.com/leyung"
     project_url = "https://github.com/leyung/MoviePilot-Plugins"
@@ -369,7 +369,7 @@ class RssSubscribeRules(_PluginBase):
                 logger.warning(f"[{self.plugin_name}] 创建订阅失败：{title}")
                 return None
         return {"title": title, "time": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
-                "action": "下载" if coverage else "订阅"}
+                "action": "下载" if coverage else "订阅", "size": torrent_size(size)}
 
     def get_form(self) -> tuple[list[dict], dict]:
         downloads = [{"title": "由 MoviePilot 自动选择", "value": ""}]
